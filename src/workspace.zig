@@ -1,0 +1,174 @@
+const std = @import("std");
+const kit = @import("root.zig");
+const ui = kit.ui;
+const dock = ui.dock;
+const Id = dock.PanelId;
+
+/// The caller owns the catalog and the initial layout. Only the active contents
+/// of each group are built. The host can keep a Tree value for an in-memory reset.
+pub const Workspace = struct {
+    tree: dock.Tree,
+    state: dock.State = .{},
+    solo: ?Id = null,
+
+    pub fn init(tree: dock.Tree) Workspace {
+        var ws: Workspace = .{ .tree = tree };
+        ws.tree.metrics = .{ .header_height = 36, .border = 0, .bottom_inset = 0, .divider = 4, .grab_slop = 2 };
+        return ws;
+    }
+
+    pub fn focus(ws: *Workspace, id: Id) void {
+        ws.tree.focus(id);
+        if (ws.solo != null) ws.solo = id;
+    }
+
+    pub fn maximize(ws: *Workspace, id: Id) void {
+        if (ws.solo != null and ws.tree.groupOf(ws.solo.?) == ws.tree.groupOf(id)) {
+            ws.solo = null;
+        } else {
+            ws.tree.focus(id);
+            ws.solo = id;
+        }
+    }
+
+    /// host.panel(context, id, window_rect) draws in a clipped, panel-local column.
+    pub fn draw(ws: *Workspace, c: *ui.Context, t: kit.Theme, host: anytype) void {
+        const Hooks = struct {
+            ws: *Workspace,
+            t: kit.Theme,
+            host: @TypeOf(host),
+            reorder: ?struct { from: Id, to: Id } = null,
+
+            pub fn tab(self: *@This(), ctx: *ui.Context, id: Id, state: dock.TabState) void {
+                const theme = self.t;
+                const label = self.ws.tree.title(id);
+                const text_width = ui.measureText(ctx, label, .{ .size = 13, .weight = .semibold }, null).w;
+                var w = text_width + 24;
+                if (!state.ghost) {
+                    const group = self.ws.tree.groupOf(id).?;
+                    const strip = self.ws.state.layout.group(group).?.header;
+                    const count = self.ws.tree.nodes[group].tab_count;
+                    w = @min(w, @max(0, strip.w - 32) / kit.chart.f(count));
+                }
+                const item = ui.div(ctx).h(34).w(w).clip();
+                defer item.end();
+                if (w < text_width + 4) {
+                    _ = item.px(2).row().itemsCenter().tooltip(label, .{});
+                } else _ = item.center();
+                const target = if (ctx.rects.get(item.id())) |r| r.contains(ctx.input.mouse) else false;
+                if (!state.ghost and target and self.ws.state.dragging) {
+                    const from = self.ws.state.press_panel.?;
+                    if (from != id and self.ws.tree.groupOf(from) == self.ws.tree.groupOf(id)) {
+                        _ = item.bg(theme.selected);
+                        if (ctx.input.released) self.reorder = .{ .from = from, .to = id };
+                    }
+                } else if (state.active or state.ghost) {
+                    _ = item.bg(theme.bg);
+                    ui.div(ctx).absolute().offset(0, 32).wFull().h(2).bg(theme.accent).end();
+                } else if (state.hovered) _ = item.bg(theme.hover);
+                ui.text(ctx, label, .{ .size = 13, .weight = .semibold, .color = if (state.active or state.hovered or state.ghost) theme.fg else theme.muted });
+            }
+
+            pub fn content(self: *@This(), ctx: *ui.Context, id: Id, rect: ui.Rect) void {
+                self.host.panel(ctx, id, rect);
+            }
+
+            pub fn header(self: *@This(), ctx: *ui.Context, id: Id, _: ui.Rect) void {
+                const b = ui.div(ctx).w(32).h(34).center().control();
+                defer b.end();
+                const maximized = self.ws.solo != null;
+                const it = ctx.interact(b.index, .{ .focusable = true });
+                const help: []const u8 = if (maximized) "还原面板" else "放大面板";
+                ctx.addA11y(b.index, .button, help, "", false, true);
+                _ = b.tooltip(help, .{});
+                ui.text(ctx, if (maximized) "↙" else "↗", .{ .size = 15, .color = if (it.hovered) self.t.accent else self.t.muted });
+                if (it.clicked) {
+                    self.ws.maximize(id);
+                    ctx.changed = true;
+                }
+            }
+        };
+        var hooks: Hooks = .{ .ws = ws, .t = t, .host = host };
+        dock.view(c, &ws.tree, &ws.state, .{
+            .background = t.line,
+            .panel = t.bg,
+            .header = t.surface,
+            .radius = 0,
+            .tab_inset = 0,
+            .tab_gap = 0,
+            .divider_hot = t.accent,
+            .drop = t.accent.alpha(0.15),
+            .drop_border = t.accent,
+            .solo = ws.solo,
+        }, &hooks, Hooks);
+        if (hooks.reorder) |r| {
+            const node = &ws.tree.nodes[ws.tree.groupOf(r.from).?];
+            const tabs = node.tabs[0..node.tab_count];
+            var i = std.mem.indexOfScalar(Id, tabs, r.from).?;
+            const to = std.mem.indexOfScalar(Id, tabs, r.to).?;
+            while (i != to) {
+                const next = if (i < to) i + 1 else i - 1;
+                std.mem.swap(Id, &tabs[i], &tabs[next]);
+                i = next;
+            }
+            node.active_tab = @intCast(to);
+            ws.state.moved += 1;
+            c.changed = true;
+        }
+    }
+};
+
+test "split resize, tab reorder and dock, maximize and restore" {
+    const Scene = struct {
+        ws: Workspace,
+        pub fn panel(_: *@This(), c: *ui.Context, id: Id, r: ui.Rect) void {
+            ui.text(c, c.print("body {d}", .{id}), .{});
+            std.debug.assert(r.h > 0 and r.w > 0);
+        }
+        fn view(s: *@This(), c: *ui.Context) void {
+            s.ws.draw(c, kit.Theme.dark, s);
+        }
+    };
+    const catalog = [_]dock.PanelInfo{ .{ .title = "Prices" }, .{ .title = "Orders" }, .{ .title = "Fills" } };
+    var tree = dock.Tree.init(&catalog);
+    try std.testing.expect(tree.insert(0, null) and tree.split(1, 0, .right) and tree.tabBehind(2, 1));
+    var scene = Scene{ .ws = Workspace.init(tree) };
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(&scene, Scene.view), .{ .width = 740, .height = 380 });
+    defer t.deinit();
+    t.settle(0.1);
+    const ws = &scene.ws;
+    try std.testing.expect(t.hasText("body 0") and t.hasText("body 1") and !t.hasText("body 2"));
+    const d = ws.state.layout.dividers[0].rect;
+    t.drag(d.x + 2, 170, d.x + 58, 170);
+    t.frame();
+    try std.testing.expect(ws.state.resized == 1 and ws.state.layout.dividers[0].rect.x > d.x + 50);
+    try t.clickText("Fills");
+    try std.testing.expect(t.hasText("body 2") and !t.hasText("body 1"));
+    const a = t.findText("Fills").?;
+    const b = t.findText("Orders").?;
+    t.drag(a.x + 4, a.y + 4, b.x + 4, b.y + 4);
+    t.frame();
+    try std.testing.expectEqual(@as(Id, 2), ws.tree.nodes[ws.tree.groupOf(2).?].tabs[0]);
+    const tab = t.findText("Fills").?;
+    t.drag(tab.x + 6, tab.y + 6, 200, 165);
+    t.frame();
+    try std.testing.expect(ws.tree.groupOf(2) == ws.tree.groupOf(0) and ws.tree.validate());
+    ws.maximize(2);
+    t.frame();
+    try std.testing.expect(t.hasText("body 2") and !t.hasText("body 1"));
+    try t.clickText("↙");
+    try std.testing.expect(t.hasText("body 1") and t.hasText("body 2"));
+    scene.ws = Workspace.init(tree);
+    t.frame();
+    try std.testing.expect(t.hasText("body 0") and !t.hasText("body 2"));
+    var narrow = dock.Tree.init(&catalog);
+    try std.testing.expect(narrow.insert(0, null) and narrow.tabBehind(1, 0) and narrow.tabBehind(2, 0));
+    scene.ws = Workspace.init(narrow);
+    t.resize(172, 270);
+    t.settle(0.1);
+    const button = t.findText("↗").?;
+    try std.testing.expect(button.x + button.w <= 172);
+    try t.clickText("Fills");
+    try std.testing.expect(t.hasText("body 2"));
+}
