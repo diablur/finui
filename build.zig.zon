@@ -1,6 +1,6 @@
 .{
     .name = .finui,
-    .version = "0.2.4",
+    .version = "0.3.0",
     .fingerprint = 0xb2117f1c5f9f4ca4,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{

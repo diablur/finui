@@ -25,12 +25,65 @@ pub fn tag(c: *Context, x: f32, y: f32, width: f32, text: []const u8, color: Col
     defer box.end();
     ui.text(c, text, .{ .color = bg, .size = 12, .weight = .semibold, .mono = true });
 }
-fn average(bars: anytype, i: usize, n: usize) ?f32 {
-    if (i + 1 < n) return null;
-    var sum: f32 = 0;
-    for (bars[i + 1 - n .. i + 1]) |b| sum += b.c;
-    return sum / f(n);
-}
+const Str = []const u8;
+
+pub const Domain = struct {
+    min: f32,
+    max: f32,
+
+    pub fn valid(d: Domain) bool {
+        return std.math.isFinite(d.min) and std.math.isFinite(d.max) and d.min < d.max;
+    }
+};
+
+/// Values and marker indices align to the original source, before pan or reduction.
+pub const Line = struct {
+    name: Str,
+    color: Color,
+    values: []const ?f32,
+    width: f32 = 1.5,
+
+    fn sample(line: Line, index: usize) ?f32 {
+        if (index >= line.values.len) return null;
+        const value = line.values[index] orelse return null;
+        return if (std.math.isFinite(value)) value else null;
+    }
+};
+
+pub const Level = struct {
+    price: f32,
+    color: Color,
+    name: Str = "",
+    dashed: bool = true,
+    fit: bool = false,
+};
+
+pub const Marker = struct {
+    index: usize,
+    price: f32,
+    color: Color,
+    text: Str = "",
+    shape: enum { dot, up, down } = .dot,
+};
+
+pub const Options = struct {
+    lines: []const Line = &.{},
+    levels: []const Level = &.{},
+    markers: []const Marker = &.{},
+    domain: ?Domain = null,
+    show_axis: bool = true,
+    show_close: bool = true,
+    tick_count: ?usize = null,
+    decimals: u3 = 2,
+    format_tick: ?*const fn (*Context, f32) Str = null,
+
+    fn number(o: Options, c: *Context, value: f32) Str {
+        return switch (o.decimals) {
+            inline else => |n| c.print("{d:." ++ std.fmt.comptimePrint("{d}", .{n}) ++ "}", .{value}),
+        };
+    }
+};
+
 const Scale = struct {
     high: f32,
     low: f32,
@@ -41,6 +94,23 @@ const Scale = struct {
     }
     fn priceAt(s: Scale, y_pos: f32) f32 {
         return s.high - (y_pos - s.top) / (s.bottom - s.top) * (s.high - s.low);
+    }
+
+    fn contains(s: Scale, price: f32) bool {
+        return price >= s.low and price <= s.high;
+    }
+
+    fn clipY(s: Scale, price: f32) f32 {
+        return s.y(std.math.clamp(price, s.low, s.high));
+    }
+
+    fn segment(s: Scale, cv: anytype, a: ui.Point, b: ui.Point, style: ui.Stroke) void {
+        if ((a.y < s.top and b.y < s.top) or (a.y > s.bottom and b.y > s.bottom)) return;
+        if (a.y == b.y) return cv.line(a, b, style);
+        const y0 = std.math.clamp(a.y, s.top, s.bottom);
+        const y1 = std.math.clamp(b.y, s.top, s.bottom);
+        const slope = (b.x - a.x) / (b.y - a.y);
+        cv.line(pt(a.x + (y0 - a.y) * slope, y0), pt(b.x + (y1 - b.y) * slope, y1), style);
     }
 };
 
@@ -94,8 +164,7 @@ pub const History = struct {
 
 const Window = struct { source: *const History, offset: usize };
 
-// Reduce only the drawing. Cursor values, panning, and averages refer to the
-// original bars, including history before the visible range.
+// Reduce only the drawing. Cursor values and overlays use the original indices.
 const Candle = struct {
     o: f32,
     h: f32,
@@ -103,7 +172,10 @@ const Candle = struct {
     c: f32,
     v: f32,
     end: usize,
-    ma: [2]?f32,
+
+    fn valid(b: Candle) bool {
+        return std.math.isFinite(b.o) and std.math.isFinite(b.c) and std.math.isFinite(b.h) and std.math.isFinite(b.l);
+    }
 
     fn from(bars: anytype, begin: usize, end: usize, window: ?Window) Candle {
         var result = Candle{
@@ -113,7 +185,6 @@ const Candle = struct {
             .c = bars[end - 1].c,
             .v = 0,
             .end = end - 1,
-            .ma = .{ average(bars, end - 1, 5), average(bars, end - 1, 20) },
         };
         if (window) |w| {
             const block = w.source.aggregate(w.offset + begin, w.offset + end);
@@ -202,23 +273,29 @@ pub const Chart = struct {
     /// Draw in the left pane of a full-window canvas. Bars are oldest first.
     pub fn draw(s: *Chart, c: *Context, cv: anytype, bars: anytype, w: f32, h: f32, theme: kit.Theme) void {
         if (w < 790 or h < 340) return;
-        s.render(c, cv, bars, .{ .w = w, .h = h }, theme, false, null);
+        s.render(c, cv, bars, .{ .w = w, .h = h }, theme, false, null, .{});
     }
 
     /// Fill a panel's content area. The origin in rect is in window coordinates.
     pub fn panel(s: *Chart, c: *Context, bars: anytype, rect: ui.Rect, theme: kit.Theme) void {
-        const cv = ui.canvas(c, .{ .width = .fill, .height = .fill, .wheel = true });
-        s.render(c, cv, bars, rect, theme, true, null);
+        s.panelWith(c, bars, rect, theme, .{});
     }
 
-    /// Same dates and MA lookback as panel(history.bars[first..end]), with
-    /// precomputed highs, lows and volume only for fully covered blocks.
+    pub fn panelWith(s: *Chart, c: *Context, bars: anytype, rect: ui.Rect, theme: kit.Theme, opt: Options) void {
+        const cv = ui.canvas(c, .{ .width = .fill, .height = .fill, .wheel = true });
+        s.render(c, cv, bars, rect, theme, true, null, opt);
+    }
+
     pub fn historyPanel(s: *Chart, c: *Context, history: *const History, first: usize, end: usize, rect: ui.Rect, theme: kit.Theme) void {
-        const cv = ui.canvas(c, .{ .width = .fill, .height = .fill, .wheel = true });
-        s.render(c, cv, history.bars[first..end], rect, theme, true, .{ .source = history, .offset = first });
+        s.historyPanelWith(c, history, first, end, rect, theme, .{});
     }
 
-    fn render(s: *Chart, c: *Context, cv: anytype, bars: anytype, rect: ui.Rect, theme: kit.Theme, embedded: bool, window: ?Window) void {
+    pub fn historyPanelWith(s: *Chart, c: *Context, history: *const History, first: usize, end: usize, rect: ui.Rect, theme: kit.Theme, opt: Options) void {
+        const cv = ui.canvas(c, .{ .width = .fill, .height = .fill, .wheel = true });
+        s.render(c, cv, history.bars[first..end], rect, theme, true, .{ .source = history, .offset = first }, opt);
+    }
+
+    fn render(s: *Chart, c: *Context, cv: anytype, bars: anytype, rect: ui.Rect, theme: kit.Theme, embedded: bool, window: ?Window, opt: Options) void {
         const w = rect.w;
         const h = rect.h;
         const top: f32 = if (embedded) 70 else 152;
@@ -236,7 +313,13 @@ pub const Chart = struct {
         const grid = theme.line;
         const up = theme.up;
         const down = theme.down;
-        const right = w - 84;
+        if (opt.domain) |d| if (!d.valid()) {
+            label(c, 14, 12, "价格范围无效", 12, theme.muted, false);
+            return;
+        };
+        const origin = if (window) |win| win.offset else 0;
+        const axis_width: f32 = if (opt.show_axis) 84 + f(opt.decimals -| 2) * 8 else 12;
+        const right = w - axis_width;
         const width = right - left;
         const split = bottom - (bottom - top) * 0.21;
         const m = pt(c.input.mouse.x - rect.x, c.input.mouse.y - rect.y);
@@ -252,106 +335,203 @@ pub const Chart = struct {
         const raw_step = width / f(s.count);
         if (inside) s.cursor = start + @min(s.count - 1, @as(usize, @intFromFloat((m.x - left) / raw_step)));
         const selected = s.selectedIndex(bars.len).?;
-        if (embedded) compactHeader(c, bars, selected, w, theme) else header(c, bars, selected, w, theme);
+        if (embedded) compactHeader(c, bars, selected, w, theme, opt) else header(c, bars, selected, w, theme, opt);
+        legend(c, opt, origin + selected, w, embedded, dim);
         const n = @min(s.count, @as(usize, @intFromFloat(@floor(width / 1.5))));
         const step = width / f(n);
         const candles = c.alloc().alloc(Candle, n) catch unreachable;
-        var lo = bars[start].l;
-        var hi = bars[start].h;
+        var lo = std.math.inf(f32);
+        var hi = -std.math.inf(f32);
         var max_v: f32 = 1;
         for (candles, 0..) |*b, i| {
             b.* = Candle.from(bars, start + i * s.count / n, start + (i + 1) * s.count / n, if (s.count / n >= History.stride * 2) window else null);
-            lo = @min(lo, b.l, b.ma[0] orelse b.l, b.ma[1] orelse b.l);
-            hi = @max(hi, b.h, b.ma[0] orelse b.h, b.ma[1] orelse b.h);
+            if (!b.valid()) continue;
+            lo = @min(lo, b.l);
+            hi = @max(hi, b.h);
             max_v = @max(max_v, b.v);
         }
-        const pad = @max((hi - lo) * 0.08, 0.01, hi * 0.00001);
-        const scale = Scale{ .low = lo - pad, .high = hi + pad, .top = top, .bottom = split };
+        if (lo > hi) return;
+        for (opt.lines) |line| {
+            for (candles) |b| if (line.sample(origin + b.end)) |v| {
+                lo = @min(lo, v);
+                hi = @max(hi, v);
+            };
+        }
+        for (opt.levels) |level| if (level.fit and std.math.isFinite(level.price)) {
+            lo = @min(lo, level.price);
+            hi = @max(hi, level.price);
+        };
+        const pad = @max((hi - lo) * 0.08, std.math.pow(f32, 10, -f(opt.decimals)), @abs(hi) * 0.00001);
+        const domain = opt.domain orelse Domain{ .min = lo - pad, .max = hi + pad };
+        const scale = Scale{ .low = domain.min, .high = domain.max, .top = top, .bottom = split };
         const price = bars[end - 1].c;
-        const last_y = scale.y(price);
+        const last_y = if (opt.show_close and scale.contains(price)) scale.y(price) else -100;
         const hover_y = inside and m.y < split;
-        const raw_tick = (scale.high - scale.low) / @max(3, @floor((split - top) / 57));
+        const raw_tick = (scale.high - scale.low) / (if (opt.tick_count) |ticks| f(std.math.clamp(ticks, 2, 64) - 1) else @max(3, @floor((split - top) / 57)));
         const unit = std.math.pow(f32, 10, @floor(@log10(raw_tick)));
         const factor: f32 = if (raw_tick <= unit * 1.5) 1 else if (raw_tick <= unit * 3) 2 else if (raw_tick <= unit * 7) 5 else 10;
-        const tick = unit * factor;
-        var level = @ceil(scale.low / tick) * tick;
-        while (level <= scale.high) : (level += tick) {
+        const tick = if (opt.tick_count == null) unit * factor else raw_tick;
+        const first_tick = if (opt.tick_count == null) @ceil(scale.low / tick) * tick else scale.low;
+        for (0..64) |k| {
+            const level = first_tick + tick * f(k);
+            if (level > scale.high + tick * 0.0001) break;
             const y = scale.y(level);
             cv.line(pt(left, y), pt(right, y), .{ .color = grid });
-            if (@abs(y - last_y) > 19 and (!hover_y or @abs(y - m.y) > 19)) label(c, right + 12, y - 8, fmt(c, "{d:.2}", .{level}), 12, dim, true);
+            if (opt.show_axis and @abs(y - last_y) > 19 and (!hover_y or @abs(y - m.y) > 19))
+                label(c, right + 12, y - 8, if (opt.format_tick) |fmt_tick| fmt_tick(c, level) else opt.number(c, level), 12, dim, true);
         }
         cv.line(pt(left, split), pt(right, split), .{ .color = grid });
         cv.line(pt(left, bottom), pt(right, bottom), .{ .color = grid });
         const stride: usize = @intFromFloat(@ceil(115 / step));
         const bw = @max(1, @min(28, step * 0.70));
         const cross_x = left + (f(selected - start) + 0.5) * raw_step;
-        var prev = [_]?ui.Point{ null, null };
         for (candles, 0..) |b, i| {
             const x = left + (f(i) + 0.5) * step;
             if ((n - 1 - i) % stride == 0 and x >= 42) {
                 cv.line(pt(x, top), pt(x, bottom), .{ .color = grid });
                 if ((!inside and s.pinned == null) or @abs(x - cross_x) > 86) label(c, x - 34, bottom + 10, bars[b.end].date, 11, dim, true);
             }
+            if (!b.valid()) continue;
             const color = if (b.c >= b.o) up else down;
-            const v_h = b.v / max_v * (bottom - split - 6);
+            const v_h = if (std.math.isFinite(b.v)) @max(0, b.v) / max_v * (bottom - split - 6) else 0;
             cv.rect(.{ .x = x - bw / 2, .y = bottom - v_h, .w = bw, .h = v_h }, if (b.c >= b.o) theme.volume_up else theme.volume_down, 0);
-            const yo = scale.y(b.o);
-            const yc = scale.y(b.c);
-            cv.line(pt(x, scale.y(b.h)), pt(x, scale.y(b.l)), .{ .color = color, .width = 1 });
-            cv.rect(.{ .x = x - bw / 2, .y = @min(yo, yc), .w = bw, .h = @max(1, @abs(yo - yc)) }, color, 0.6);
-            for (b.ma, [_]Color{ theme.ma5, theme.ma20 }, 0..) |ma, ma_color, k| {
-                if (ma) |avg| {
-                    const p = pt(x, scale.y(avg));
-                    if (prev[k]) |last| cv.line(last, p, .{ .color = ma_color, .width = 1.5 });
-                    prev[k] = p;
-                }
+            if (b.h < scale.low or b.l > scale.high) continue;
+            cv.line(pt(x, scale.clipY(b.h)), pt(x, scale.clipY(b.l)), .{ .color = color, .width = 1 });
+            if (@max(b.o, b.c) < scale.low or @min(b.o, b.c) > scale.high) continue;
+            const yo = scale.clipY(b.o);
+            const yc = scale.clipY(b.c);
+            cv.rect(.{ .x = x - bw / 2, .y = @min(yo, yc, split - 1), .w = bw, .h = @max(1, @abs(yo - yc)) }, color, 0.6);
+        }
+        for (opt.lines) |line| {
+            var prev: ?ui.Point = null;
+            var from = origin + start;
+            for (candles, 0..) |b, i| {
+                const index = origin + b.end;
+                if (prev != null) for (from..index) |j| {
+                    if (line.sample(j) == null) {
+                        prev = null;
+                        break;
+                    }
+                };
+                from = index + 1;
+                const price_at = line.sample(index) orelse {
+                    prev = null;
+                    continue;
+                };
+                const p = pt(left + (f(i) + 0.5) * step, scale.y(price_at));
+                if (prev) |last| scale.segment(cv, last, p, .{ .color = line.color, .width = line.width });
+                prev = p;
             }
         }
-        const last_color = if (price >= bars[end - 2].c) up else down;
-        cv.line(pt(left, last_y), pt(right, last_y), .{ .color = last_color, .dash = .{ 3, 5 }, .width = 0.8 });
-        if (!hover_y or @abs(m.y - last_y) > 23) tag(c, right + 4, last_y, 72, fmt(c, "{d:.2}", .{price}), last_color, theme.bg);
-        label(c, right + 12, split + 4, "VOL", 11, dim, true);
-        if (bottom - split > 38) label(c, right + 12, split + 21, fmt(c, "{d:.1}M", .{max_v / 1e6}), 11, dim, true);
+        if (last_y >= 0) {
+            const last_color = if (price >= bars[end - 2].c) up else down;
+            cv.line(pt(left, last_y), pt(right, last_y), .{ .color = last_color, .dash = .{ 3, 5 }, .width = 0.8 });
+            if (opt.show_axis and (!hover_y or @abs(m.y - last_y) > 23)) tag(c, right + 4, last_y, axis_width - 12, opt.number(c, price), last_color, theme.bg);
+        }
+        drawAnnotations(c, cv, opt, scale, origin + start, origin + end, right, theme);
+        if (opt.show_axis) {
+            label(c, right + 12, split + 4, "VOL", 11, dim, true);
+            if (bottom - split > 38) label(c, right + 12, split + 21, fmt(c, "{d:.1}M", .{max_v / 1e6}), 11, dim, true);
+        }
         if (inside or s.pinned != null) {
             const cross = ui.Stroke{ .color = dim, .dash = .{ 4, 4 } };
             cv.line(pt(cross_x, top), pt(cross_x, bottom), cross);
             if (hover_y) {
                 cv.line(pt(left, m.y), pt(right, m.y), cross);
-                tag(c, right + 4, m.y, 72, fmt(c, "{d:.2}", .{scale.priceAt(m.y)}), ink, theme.bg);
+                if (opt.show_axis) tag(c, right + 4, m.y, axis_width - 12, opt.number(c, scale.priceAt(m.y)), ink, theme.bg);
             }
             tag(c, @max(4, cross_x - 46), bottom + 17, 92, bars[selected].date, ink, theme.bg);
         }
     }
 };
 
-fn compactHeader(c: *Context, bars: anytype, i: usize, w: f32, t: kit.Theme) void {
-    const b = bars[i];
-    label(c, 14, 6, fmt(c, "{d:.2}", .{b.c}), 22, t.fg, true);
-    if (i > 0 and w >= 391) {
-        const diff = b.c - bars[i - 1].c;
-        const delta = kit.percent(c, t, diff / bars[i - 1].c * 100);
-        label(c, 132, 13, delta.text, 13, delta.color.?, true);
+fn drawAnnotations(c: *Context, cv: anytype, opt: Options, scale: Scale, start: usize, end: usize, right: f32, theme: kit.Theme) void {
+    const labels = c.alloc().alloc(f32, opt.levels.len) catch unreachable;
+    var used: usize = 0;
+    for (opt.levels) |level| {
+        if (!scale.contains(level.price)) continue;
+        const y = scale.y(level.price);
+        var stroke = ui.Stroke{ .color = level.color, .width = 1 };
+        if (level.dashed) stroke.dash = .{ 4, 4 };
+        cv.line(pt(left, y), pt(right, y), stroke);
+        const text = if (level.name.len != 0) c.print("{s} {s}", .{ level.name, opt.number(c, level.price) }) else opt.number(c, level.price);
+        const width = ui.measureText(c, text, .{ .size = 12, .mono = true, .weight = .semibold }, null).w + 14;
+        if (width > right - left) continue;
+        const pos = std.math.clamp(y, scale.top + 11, scale.bottom - 11);
+        var label_y: ?f32 = null;
+        for (0..used * 2 + 1) |k| {
+            const test_y = pos + (if (k % 2 == 0) @as(f32, 23) else -23) * f((k + 1) / 2);
+            if (test_y < scale.top + 11 or test_y > scale.bottom - 11) continue;
+            for (labels[0..used]) |other| {
+                if (@abs(other - test_y) < 22) break;
+            } else {
+                label_y = test_y;
+                break;
+            }
+        }
+        const dest = label_y orelse continue;
+        labels[used] = dest;
+        used += 1;
+        if (dest != pos) cv.line(pt(left + 2, y), pt(left + 2, dest), stroke);
+        tag(c, left, dest, width, text, level.color, theme.bg);
     }
-    label(c, w - 112, 13, b.date, 12, t.muted, true);
-    for ([_][]const u8{ "开", "高", "低", "收" }, [_]f32{ b.o, b.h, b.l, b.c }, 0..) |title, v, k| {
-        const x = 14 + f(k) * 91;
-        if (x + 85 > w) break;
-        label(c, x, 40, title, 12, t.muted, false);
-        label(c, x + 19, 40, fmt(c, "{d:.2}", .{v}), 12, t.fg, true);
-    }
-    for ([_]usize{ 5, 20 }, [_]Color{ t.ma5, t.ma20 }, 0..) |n, col, k| {
-        const x = 386 + f(k) * 114;
-        if (x + 108 > w) break;
-        if (average(bars, i, n)) |v| label(c, x, 40, fmt(c, "MA{d} {d:.2}", .{ n, v }), 12, col, true);
+    for (opt.markers) |marker| {
+        if (marker.index < start or marker.index >= end or !scale.contains(marker.price)) continue;
+        const x = left + (f(marker.index - start) + 0.5) * (right - left) / f(end - start);
+        const y = scale.y(marker.price);
+        const dy: f32 = if (marker.shape == .down) -1 else 1;
+        if (marker.shape == .dot) {
+            cv.circle(pt(x, y), 4, marker.color);
+        } else {
+            const stroke = ui.Stroke{ .color = marker.color, .width = 2 };
+            cv.line(pt(x, y), pt(x, y + 12 * dy), stroke);
+            cv.line(pt(x - 5, y + 6 * dy), pt(x, y), stroke);
+            cv.line(pt(x + 5, y + 6 * dy), pt(x, y), stroke);
+        }
+        if (marker.text.len != 0) {
+            const width = ui.measureText(c, marker.text, .{ .size = 11, .mono = true }, null).w;
+            const text_y = std.math.clamp(y + 22 * dy - 7, scale.top, scale.bottom - 14);
+            label(c, @max(left, @min(right - width, x - width / 2)), text_y, marker.text, 11, marker.color, true);
+        }
     }
 }
 
-fn header(c: *Context, bars: anytype, i: usize, w: f32, theme: kit.Theme) void {
+fn legend(c: *Context, opt: Options, index: usize, w: f32, embedded: bool, dim: Color) void {
+    var x: f32 = if (embedded) 14 + 4 * (91 + f(opt.decimals -| 2) * 8) + 8 else 535;
+    for (opt.lines) |line| {
+        const value = line.sample(index);
+        const text = c.print("{s} {s}", .{ line.name, if (value) |v| opt.number(c, v) else "—" });
+        const width = ui.measureText(c, text, .{ .size = 12, .mono = true }, null).w;
+        if (x + width > w - 8) break;
+        label(c, x, if (embedded) 40 else 118, text, 12, if (value != null) line.color else dim, true);
+        x += width + 16;
+    }
+}
+
+fn compactHeader(c: *Context, bars: anytype, i: usize, w: f32, t: kit.Theme, opt: Options) void {
+    const b = bars[i];
+    const extra = f(opt.decimals -| 2);
+    label(c, 14, 6, opt.number(c, b.c), 22, t.fg, true);
+    if (i > 0 and bars[i - 1].c != 0 and w >= 391 + 14 * extra) {
+        const diff = b.c - bars[i - 1].c;
+        const delta = kit.percent(c, t, diff / bars[i - 1].c * 100);
+        label(c, 132 + 14 * extra, 13, delta.text, 13, delta.color.?, true);
+    }
+    label(c, w - 112, 13, b.date, 12, t.muted, true);
+    for ([_][]const u8{ "开", "高", "低", "收" }, [_]f32{ b.o, b.h, b.l, b.c }, 0..) |title, v, k| {
+        const x = 14 + f(k) * (91 + 8 * extra);
+        if (x + 85 + 8 * extra > w) break;
+        label(c, x, 40, title, 12, t.muted, false);
+        label(c, x + 19, 40, opt.number(c, v), 12, t.fg, true);
+    }
+}
+
+fn header(c: *Context, bars: anytype, i: usize, w: f32, theme: kit.Theme, opt: Options) void {
     const ink = theme.fg;
     const dim = theme.muted;
     const b = bars[i];
-    label(c, left, 70, fmt(c, "{d:.2}", .{b.c}), 28, ink, false);
-    if (i > 0) {
+    label(c, left, 70, opt.number(c, b.c), 28, ink, false);
+    if (i > 0 and bars[i - 1].c != 0) {
         const diff = b.c - bars[i - 1].c;
         const sign: []const u8 = if (diff >= 0) "+" else "";
         label(c, 142, 82, fmt(c, "{s}{d:.2}  ({s}{d:.2}%)", .{ sign, diff, sign, diff / bars[i - 1].c * 100 }), 14, theme.change(diff), true);
@@ -363,10 +543,6 @@ fn header(c: *Context, bars: anytype, i: usize, w: f32, theme: kit.Theme) void {
         label(c, x + 21, 117, fmt(c, "{d:.2}", .{value}), 13, ink, true);
     }
     label(c, 418, 117, fmt(c, "VOL {d:.2}M", .{b.v / 1e6}), 13, dim, true);
-    for ([_]usize{ 5, 20 }, [_]Color{ theme.ma5, theme.ma20 }, 0..) |n, col, j| {
-        const t = if (average(bars, i, n)) |a| fmt(c, "MA{d} {d:.2}", .{ n, a }) else fmt(c, "MA{d} —", .{n});
-        label(c, w - 257 + f(j) * 120, 117, t, 13, col, true);
-    }
 }
 
 const TestBar = struct {
@@ -378,7 +554,7 @@ const TestBar = struct {
     v: f32 = 10,
 };
 
-test "downsampled candlestick keeps open, extremes, final close, volume and last moving average" {
+test "downsampled candlestick keeps open, extremes, final close and volume" {
     var sample: [25]TestBar = @splat(.{});
     sample[20].o = 19;
     sample[21].l = 3;
@@ -387,11 +563,9 @@ test "downsampled candlestick keeps open, extremes, final close, volume and last
     const bar = Candle.from(&sample, 20, 25, null);
     try std.testing.expect(bar.o == 19 and bar.c == 18 and bar.h == 99 and bar.l == 3);
     try std.testing.expect(bar.end == 24 and bar.v == 50);
-    try std.testing.expectApproxEqAbs(@as(f32, 20.4), bar.ma[0].?, 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f32, 20.85), bar.ma[1].?, 0.0001);
 }
 
-test "rolling history matches raw OHLCV and averages across partial and whole blocks" {
+test "rolling history matches raw OHLCV across partial and whole blocks" {
     var bars: [1003]History.Bar = undefined;
     for (&bars, 0..) |*v, i| {
         const price = f(i * 71 % 149);
@@ -409,6 +583,54 @@ test "rolling history matches raw OHLCV and averages across partial and whole bl
             }
         }
     }
+}
+
+test "external levels and lines use full history indices without changing bar data" {
+    const Scene = struct {
+        chart: Chart = .{ .count = 4 },
+        history: History,
+        options: Options = .{},
+
+        fn tick(_: *Context, _: f32) Str {
+            return "tick";
+        }
+
+        fn view(s: *@This(), c: *Context) void {
+            const box = ui.div(c).sizeFull();
+            defer box.end();
+            s.chart.historyPanelWith(c, &s.history, 3, 7, .{ .w = 900, .h = 360 }, kit.Theme.dark, s.options);
+        }
+    };
+    const bars: [8]History.Bar = @splat(.{ .o = 8, .h = 10, .l = 7, .c = 9, .v = 0, .date = "day" });
+    var scene = Scene{ .history = try History.init(std.testing.allocator, &bars) };
+    defer scene.history.deinit(std.testing.allocator);
+    var tester: ui.Tester = undefined;
+    try tester.init(std.testing.allocator, .init(&scene, Scene.view), .{ .width = 900, .height = 360 });
+    defer tester.deinit();
+    tester.frame();
+    try std.testing.expect(!tester.hasText("custom 9.125"));
+    const line = Line{ .name = "custom", .color = kit.Theme.dark.accent, .values = &.{ 100, 20, 11, 4, null, 8, 9.125, std.math.nan(f32) } };
+    try std.testing.expect(line.sample(4) == null and line.sample(7) == null and line.sample(8) == null);
+    scene.options = .{
+        .decimals = 3,
+        .format_tick = Scene.tick,
+        .domain = .{ .min = 6, .max = 10 },
+        .lines = &.{line},
+        .levels = &.{.{ .name = "ref", .price = 8.5, .color = line.color }},
+        .markers = &.{
+            .{ .index = 1, .price = 8, .color = line.color, .text = "before" },
+            .{ .index = 5, .price = 9, .color = line.color, .text = "here" },
+            .{ .index = 6, .price = 77, .color = line.color, .text = "high" },
+        },
+    };
+    tester.frame();
+    try std.testing.expect(tester.hasText("tick") and tester.hasText("custom 9.125") and tester.hasText("ref 8.500"));
+    try std.testing.expect(tester.hasText("here") and !tester.hasText("before") and !tester.hasText("high"));
+    scene.chart.locate(1, 4);
+    scene.options.show_axis = false;
+    tester.frame();
+    try std.testing.expect(!tester.hasText("tick") and tester.hasText("custom —"));
+    try std.testing.expectEqual(@as(f32, 9), scene.history.bars[6].c);
 }
 
 test "two independent panel charts, shrinking input and dense history" {

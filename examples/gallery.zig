@@ -192,7 +192,13 @@ pub const Scene = struct {
         top.end();
         const plot = ui.div(c).wFull().h(@max(0, r.h - 40)).clip();
         defer plot.end();
-        s.chart.panel(c, &s.market.history[s.ticker].bars, .{ .x = r.x, .y = r.y + 40, .w = r.w, .h = r.h - 40 }, t);
+        const series = &s.market.history[s.ticker];
+        const i = data.days - 16;
+        s.chart.panelWith(c, &series.bars, .{ .x = r.x, .y = r.y + 40, .w = r.w, .h = r.h - 40 }, t, .{
+            .lines = &.{.{ .name = "参考", .color = t.series[1], .values = &series.reference }},
+            .levels = &.{.{ .name = "价位", .color = t.accent, .price = s.level orelse series.bars[i].o }},
+            .markers = &.{.{ .index = i, .price = series.bars[i].l, .shape = .up, .color = t.series[0], .text = "B" }},
+        });
     }
 
     fn returns(s: *Scene, c: *Ctx, r: ui.Rect) void {
@@ -200,7 +206,7 @@ pub const Scene = struct {
         const benchmark: usize = if (s.ticker == 3) 11 else 3;
         s.curve.panel(c, t, r, &s.market.dates, &.{
             .{ .name = data.names[s.ticker].code, .color = t.accent, .values = &s.market.history[s.ticker].trend },
-            .{ .name = data.names[benchmark].code, .color = t.ma5, .values = &s.market.history[benchmark].trend },
+            .{ .name = data.names[benchmark].code, .color = t.series[0], .values = &s.market.history[benchmark].trend },
         });
     }
 

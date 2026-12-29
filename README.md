@@ -28,7 +28,7 @@ zig build gallery -Doptimize=ReleaseFast
 
 | 组件 | 功能 |
 | --- | --- |
-| [`Chart` 和 `History`](src/chart.zig) | K 线、成交量、MA5、MA20、十字线与日期定位。缩小时合并相邻 K 线，保留区间的开盘价、最高价、最低价、收盘价和总成交量。 |
+| [`Chart` 和 `History`](src/chart.zig) | K 线、成交量、外部曲线、水平价位、事件标记、十字线和日期定位。缩小时合并相邻 K 线，保留区间开高低收与总成交量。 |
 | [`Grid`](src/grid.zig) | 按可见行列绘制，支持固定表头、冻结前几列、拖动调宽、排序、键盘选区和多格复制。 |
 | [`quoteRow` 和 `sparkline`](src/root.zig) | 在一行内显示代码、走势、最新价和涨跌幅，随可用宽度调整显示内容。 |
 | [`depthRow` 和 `Curve`](src/market.zig) | 绘制买卖盘深度和多条收益曲线。缺失数据处断开曲线，可点击固定日期查看读数。 |
@@ -107,6 +107,19 @@ const Quote = struct {
 - `quoteRow` 用首尾两个收盘价计算涨跌幅。显示近 5 日涨跌幅时传入 6 个收盘价。`percent` 接收百分数，`1.25` 显示为 `+1.25%`，`null` 显示为 `—`。
 - `Chart.panel` 接收按时间升序排列的 K 线。每根包含字符串 `date` 和 `f32` 类型的 `o`、`h`、`l`、`c`、`v`。传入的矩形以窗口为坐标原点。切换标的时调用 `chart.period(chart.count)` 重置平移和定位。
 - 对于反复查看的固定历史数据，使用 `History.init(allocator, bars)` 建立索引，交给 `chart.historyPanel` 绘制 `[first, end)` 区间。原始 K 线和日期字符串需保留到 `history.deinit(allocator)`。数据修订后重建索引。
+
+从 0.3 起，图表默认只画行情。应用负责计算和命名附加序列，用 `theme.series` 取通用配色。向 `panelWith` 或 `historyPanelWith` 的最后一个参数传入 `fin.chart.Options` 即可叠加数据。
+
+```zig
+chart.panelWith(c, bars, rect, theme, .{
+    .lines = &.{.{ .name = "参考", .values = values, .color = theme.series[0] }},
+    .levels = &.{.{ .name = "价位", .price = 102.5, .color = theme.accent }},
+    .markers = &.{.{ .index = 19, .price = 101, .shape = .up, .text = "A", .color = theme.up }},
+    .decimals = 3,
+});
+```
+
+`values` 是与原始行情对齐的 `[]const ?f32`。空值和非有限值会断线。索引从完整输入的第 0 根开始，平移、压缩和截取历史窗口都不改变索引。图层只在本帧借用。用 `domain = .{ .min = 90, .max = 110 }` 固定价格范围，或让图表自动适配。水平线默认不拉伸价格范围，可用 `fit = true` 加入自动定标。`tick_count`、`format_tick`、`show_axis` 和 `show_close` 分别控制刻度数、刻度文字、价格轴和最后可见收盘线。
 
 ### 表格与工作区
 

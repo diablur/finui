@@ -21,6 +21,7 @@ pub const Bar = struct { date: []const u8, o: f32, h: f32, l: f32, c: f32, v: f3
 pub const History = struct {
     bars: [days]Bar = undefined,
     trend: [days]?f32 = undefined,
+    reference: [days]?f32 = undefined,
     closes: [22]f32 = undefined,
 
     pub fn last(s: *const History) f32 {
@@ -61,6 +62,7 @@ pub const Market = struct {
                 const close = hundredth(o * (1.00035 + cycle + 0.028 * move));
                 b.* = .{ .date = date, .o = o, .c = close, .h = hundredth(@max(o, close) * (1 + random.float(f32) * 0.013)), .l = hundredth(@min(o, close) * (1 - random.float(f32) * 0.013)), .v = (9 + random.float(f32) * 20 + @abs(move) * 52) * 1e6 };
                 h.trend[idx] = (close / name.base - 1) * 100;
+                h.reference[idx] = if (idx == 0) close else h.reference[idx - 1].? * 0.85 + close * 0.15;
                 last = close;
             }
             for (&h.closes, h.bars[days - h.closes.len ..]) |*v, b| v.* = b.c;
