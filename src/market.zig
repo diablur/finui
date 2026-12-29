@@ -58,6 +58,7 @@ pub const Curve = struct {
             std.debug.assert(line.values.len == dates.len);
             for (line.values) |value| {
                 if (value) |v| {
+                    if (!std.math.isFinite(v)) continue;
                     lo = @min(lo, v);
                     hi = @max(hi, v);
                     valid = true;
@@ -108,10 +109,11 @@ pub const Curve = struct {
             }
             var prev: ?ui.Point = null;
             for (line.values, 0..) |value, i| {
-                const v = value orelse {
+                if (value == null or !std.math.isFinite(value.?)) {
                     prev = null;
                     continue;
-                };
+                }
+                const v = value.?;
                 const p = pt(left + f(i) * dx, top + (hi - v) * scale);
                 if (prev) |a| cv.line(a, p, .{ .width = 1.65, .color = line.color });
                 if (i == focus) cv.circle(p, 3.5, line.color);

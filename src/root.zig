@@ -5,6 +5,7 @@ pub const chart = @import("chart.zig");
 pub const Chart = chart.Chart;
 pub const History = chart.History;
 pub const Grid = @import("grid.zig").Grid;
+pub const VariableList = @import("variable_list.zig").VariableList;
 pub const Column = @import("grid.zig").Column;
 pub const Cell = @import("grid.zig").Cell;
 pub const Workspace = @import("workspace.zig").Workspace;
@@ -154,7 +155,8 @@ pub const Theme = struct {
 };
 
 pub fn percent(c: *ui.Context, t: Theme, value: ?f32) Cell {
-    const n = value orelse return .{ .text = "—", .color = t.muted };
+    if (value == null or !std.math.isFinite(value.?)) return .{ .text = "—", .color = t.muted };
+    const n = if (@abs(value.?) < 0.005) 0 else value.?;
     const sign: []const u8 = if (n > 0) "+" else "";
     return .{ .text = c.print("{s}{d:.2}%", .{ sign, n }), .color = t.change(n) };
 }
@@ -165,9 +167,15 @@ pub fn segments(c: *ui.Context, t: Theme, rect: ui.Rect, labels: []const []const
     defer strip.end();
     var result: ?usize = null;
     const width = (rect.w - 6) / chart.f(labels.len);
+    var previous: u64 = 0;
+    var focus_next = false;
     for (labels, 0..) |text, i| {
         const b = ui.div(c).w(width).h(rect.h - 6).rounded(5).center().control();
         defer b.end();
+        if (focus_next) {
+            ui.focusId(c, b.id());
+            focus_next = false;
+        }
         const it = c.interact(b.index, .{ .focusable = true });
         c.addA11y(b.index, .tab, text, "", active == i, true);
         _ = b.bg(if (active == i) t.bg else if (it.hovered) t.surface else t.hover);
@@ -176,16 +184,41 @@ pub fn segments(c: *ui.Context, t: Theme, rect: ui.Rect, labels: []const []const
             result = i;
             c.changed = true;
         }
+        if (it.focused) {
+            const left = c.input.key == .left or c.shortcut(.{ .key = ui.Shortcut.left });
+            const right = c.input.key == .right or c.shortcut(.{ .key = ui.Shortcut.right });
+            if (left or right) {
+                if (left and i > 0) {
+                    result = i - 1;
+                    ui.focusId(c, previous);
+                } else if (right and i + 1 < labels.len) {
+                    result = i + 1;
+                    focus_next = true;
+                }
+                c.input.key = null;
+                c.changed = true;
+            }
+        }
+        previous = b.id();
     }
     return result;
 }
 
 pub fn sparkline(cv: anytype, rect: ui.Rect, values: []const f32, color: Color) void {
     if (values.len < 2) return;
-    const lo = std.mem.min(f32, values);
-    const hi = std.mem.max(f32, values);
+    var lo = std.math.inf(f32);
+    var hi = -std.math.inf(f32);
+    for (values) |v| {
+        if (!std.math.isFinite(v)) continue;
+        lo = @min(lo, v);
+        hi = @max(hi, v);
+    }
     var prev: ?ui.Point = null;
     for (values, 0..) |v, i| {
+        if (!std.math.isFinite(v)) {
+            prev = null;
+            continue;
+        }
         const fraction = if (hi == lo) 0.5 else (hi - v) / (hi - lo);
         const p = chart.pt(rect.x + rect.w * chart.f(i) / chart.f(values.len - 1), rect.y + fraction * rect.h);
         if (prev) |a| cv.line(a, p, .{ .color = color, .width = 1.4 });
@@ -195,8 +228,8 @@ pub fn sparkline(cv: anytype, rect: ui.Rect, values: []const f32, color: Color) 
 
 /// Pass N+1 closing prices for an N-session change, including the base close.
 pub fn quoteRow(c: *ui.Context, cv: anytype, t: Theme, rect: ui.Rect, symbol: []const u8, closes: []const f32, selected: bool) bool {
-    const last = if (closes.len > 0) closes[closes.len - 1] else null;
-    const ch = percent(c, t, if (closes.len > 1 and closes[0] != 0) (last.? / closes[0] - 1) * 100 else null);
+    const last = if (closes.len > 0 and std.math.isFinite(closes[closes.len - 1])) closes[closes.len - 1] else null;
+    const ch = percent(c, t, if (last != null and closes.len > 1 and closes[0] != 0 and std.math.isFinite(closes[0])) (last.? / closes[0] - 1) * 100 else null);
     const price: []const u8 = if (last) |v| c.print("{d:.2}", .{v}) else "—";
     ui.key(c, symbol);
     const row = ui.div(c).absolute().offset(rect.x, rect.y).w(rect.w).h(rect.h).control();
@@ -219,6 +252,7 @@ pub fn quoteRow(c: *ui.Context, cv: anytype, t: Theme, rect: ui.Rect, symbol: []
 test "close at the oldest and newest session stays visible" {
     _ = @import("grid.zig");
     _ = @import("scatter.zig");
+    _ = @import("variable_list.zig");
     _ = @import("workspace.zig");
     _ = widgets;
     _ = @import("market.zig");
@@ -229,4 +263,29 @@ test "close at the oldest and newest session stays visible" {
     try std.testing.expect(state.pinned == 308 and state.offset == 0);
     state.period(21);
     try std.testing.expect(state.pinned == null and state.count == 21);
+}
+
+test "focused segments move once, and missing and rounded-zero percentages stay neutral" {
+    const Scene = struct {
+        active: usize = 1,
+        fn view(s: *@This(), c: *ui.Context) void {
+            const t = Theme.dark;
+            if (segments(c, t, .{ .w = 200, .h = 30 }, &.{ "one", "two", "three" }, s.active)) |i| s.active = i;
+            ui.text(c, percent(c, t, -0.0001).text, .{});
+            ui.text(c, percent(c, t, std.math.inf(f32)).text, .{});
+        }
+    };
+    var s = Scene{};
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(&s, Scene.view), .{ .width = 230, .height = 105 });
+    defer t.deinit();
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("0.00%") and t.hasText("—"));
+    try t.clickText("two");
+    try std.testing.expect(t.shortcut(.{ .key = ui.Shortcut.left }));
+    try std.testing.expectEqual(0, s.active);
+    t.key(.right);
+    try std.testing.expectEqual(1, s.active);
+    t.key(.right);
+    try std.testing.expectEqual(2, s.active);
 }

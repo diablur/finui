@@ -34,7 +34,8 @@ zig build gallery -Doptimize=ReleaseFast
 | [`quoteRow` 和 `sparkline`](src/root.zig) | 在一行内显示代码、走势、最新价和涨跌幅，随可用宽度调整显示内容。 |
 | [`depthRow` 和 `Curve`](src/market.zig) | 绘制买卖盘深度和多条收益曲线。缺失数据处断开曲线，可点击固定日期查看读数。 |
 | [`Scatter`](src/scatter.zig) | 在两条连续数轴上绘制多组散点，按距离命中数据点，可按 ID 固定并联动其他视图。 |
-| [`Workspace`](src/workspace.zig) | 拖动标签换序、分栏或合并，调整面板大小，单独放大和还原面板。 |
+| [`Workspace`](src/workspace.zig) | 拖动标签换序、分栏或合并，调整面板大小，单独放大和还原面板。窄窗可从下拉菜单切换标签。 |
+| [`VariableList`](src/variable_list.zig) | 按行高索引定位可见区，只构建附近的记录，适用于长短不一的消息和时间线。 |
 | [常用控件](src/widgets.zig) | 搜索框、按钮、徽标、状态提示、指标卡、事件时间线和详情侧栏。 |
 
 `Theme.dark` 和 `Theme.light` 默认绿涨红跌。用 `Theme.dark.redUp()` 或 `Theme.light.redUp()` 切换为红涨绿跌，警告和错误提示的颜色保持不变。
@@ -110,7 +111,7 @@ const Quote = struct {
 - `Chart.panel` 接收按时间升序排列的 K 线。每根包含字符串 `date` 和 `f32` 类型的 `o`、`h`、`l`、`c`、`v`。传入的矩形以窗口为坐标原点。切换标的时调用 `chart.period(chart.count)` 重置平移和定位。
 - 对于反复查看的固定历史数据，使用 `History.init(allocator, bars)` 建立索引，交给 `chart.historyPanel` 绘制 `[first, end)` 区间。原始 K 线和日期字符串需保留到 `history.deinit(allocator)`。数据修订后重建索引。
 
-从 0.3 起，图表默认只画行情。应用负责计算和命名附加序列，用 `theme.series` 取通用配色。向 `panelWith` 或 `historyPanelWith` 的最后一个参数传入 `fin.chart.Options` 即可叠加数据。
+从 0.3 起，图表默认只画行情。应用负责计算和命名附加序列，用 `theme.series` 取通用配色。将 `fin.chart.Options` 传给 `panelWith` 或 `historyPanelWith` 即可叠加数据。0.6 起，全窗口画布也可用 `drawWith`，水平线可指定 `index`，仅在该根 K 线可见时显示并参与定标。
 
 ```zig
 chart.panelWith(c, bars, rect, theme, .{
@@ -144,6 +145,8 @@ scatter.panel(c, theme, rect, &.{
 - 每种表格在应用中保存一个 `Grid.Preferences(列数)`，从文件恢复时先检查 `prefs.valid(grid.frozen)`。绘制表头前调用 `prefs.bind(&grid)`，拖表头换列，拖分隔线调宽。冻结列不能移动。排序和取值仍用原始列号。`resetColumns()` 恢复原顺序与宽度。设置 `Column.fill = true` 可让未手动调宽的列从 `min_width` 开始平分空余宽度。
 - `Grid.RowIndex` 可缓存筛选和排序结果。用数据快照的 arena 分配索引，让它在多次重绘之间保持有效。数据或筛选条件改变时递增 `revision`。
 - [工作台示例](examples/gallery.zig) 用 `Workspace.init(tree)` 创建布局，通过 `panel(c, id, rect)` 绘制各组当前可见的面板。布局保存方式由应用决定。
+- 将标签拖到同组另一标签的左半边或右半边，竖线指示松手后的插入位置。标题放不下时，点 ▾ 可查看完整列表，也可用上下键和回车选择。
+- 变高列表用 `VariableList.indexInPlace(heights)` 将调用方的行高数组就地改为累计高度。保留这份数组，内容或换行宽度变化时重新建立。用 `list.rows(c, .{})` 取得迭代器，对每个 `next()` 返回的 `index` 和 `height` 绘制对应高度的一行，结束时调用 `end()`。`scroll_to` 接受目标行号。
 
 ## 构建与测试
 

@@ -56,6 +56,13 @@ pub const Level = struct {
     name: Str = "",
     dashed: bool = true,
     fit: bool = false,
+    /// Only show this level while the associated source index is visible.
+    index: ?usize = null,
+
+    fn visible(level: Level, start: usize, end: usize) bool {
+        const i = level.index orelse return true;
+        return i >= start and i < end;
+    }
 };
 
 pub const Marker = struct {
@@ -272,8 +279,12 @@ pub const Chart = struct {
 
     /// Draw in the left pane of a full-window canvas. Bars are oldest first.
     pub fn draw(s: *Chart, c: *Context, cv: anytype, bars: anytype, w: f32, h: f32, theme: kit.Theme) void {
+        s.drawWith(c, cv, bars, w, h, theme, .{});
+    }
+
+    pub fn drawWith(s: *Chart, c: *Context, cv: anytype, bars: anytype, w: f32, h: f32, theme: kit.Theme, opt: Options) void {
         if (w < 790 or h < 340) return;
-        s.render(c, cv, bars, .{ .w = w, .h = h }, theme, false, null, .{});
+        s.render(c, cv, bars, .{ .w = w, .h = h }, theme, false, null, opt);
     }
 
     /// Fill a panel's content area. The origin in rect is in window coordinates.
@@ -357,7 +368,7 @@ pub const Chart = struct {
                 hi = @max(hi, v);
             };
         }
-        for (opt.levels) |level| if (level.fit and std.math.isFinite(level.price)) {
+        for (opt.levels) |level| if (level.fit and level.visible(origin + start, origin + end) and std.math.isFinite(level.price)) {
             lo = @min(lo, level.price);
             hi = @max(hi, level.price);
         };
@@ -449,7 +460,7 @@ fn drawAnnotations(c: *Context, cv: anytype, opt: Options, scale: Scale, start: 
     const labels = c.alloc().alloc(f32, opt.levels.len) catch unreachable;
     var used: usize = 0;
     for (opt.levels) |level| {
-        if (!scale.contains(level.price)) continue;
+        if (!level.visible(start, end) or !scale.contains(level.price)) continue;
         const y = scale.y(level.price);
         var stroke = ui.Stroke{ .color = level.color, .width = 1 };
         if (level.dashed) stroke.dash = .{ 4, 4 };
@@ -497,7 +508,7 @@ fn drawAnnotations(c: *Context, cv: anytype, opt: Options, scale: Scale, start: 
 }
 
 fn legend(c: *Context, opt: Options, index: usize, w: f32, embedded: bool, dim: Color) void {
-    var x: f32 = if (embedded) 14 + 4 * (91 + f(opt.decimals -| 2) * 8) + 8 else 535;
+    var x: f32 = if (embedded) 14 + 4 * (91 + f(opt.decimals -| 2) * 8) + 8 else 535 + f(opt.decimals -| 2) * 32;
     for (opt.lines) |line| {
         const value = line.sample(index);
         const text = c.print("{s} {s}", .{ line.name, if (value) |v| opt.number(c, v) else "—" });
@@ -533,16 +544,17 @@ fn header(c: *Context, bars: anytype, i: usize, w: f32, theme: kit.Theme, opt: O
     label(c, left, 70, opt.number(c, b.c), 28, ink, false);
     if (i > 0 and bars[i - 1].c != 0) {
         const diff = b.c - bars[i - 1].c;
-        const sign: []const u8 = if (diff >= 0) "+" else "";
-        label(c, 142, 82, fmt(c, "{s}{d:.2}  ({s}{d:.2}%)", .{ sign, diff, sign, diff / bars[i - 1].c * 100 }), 14, theme.change(diff), true);
+        const sign: []const u8 = if (diff > 0) "+" else "";
+        const delta = kit.percent(c, theme, diff / bars[i - 1].c * 100);
+        label(c, 142 + f(opt.decimals -| 2) * 18, 82, fmt(c, "{s}{s}  ({s})", .{ sign, opt.number(c, diff), delta.text }), 14, theme.change(diff), true);
     }
     label(c, w - 135, 81, b.date, 15, ink, true);
     for ([_][]const u8{ "开", "高", "低", "收" }, [_]f32{ b.o, b.h, b.l, b.c }, 0..) |name, value, j| {
-        const x = left + f(j) * 98;
+        const x = left + f(j) * (98 + f(opt.decimals -| 2) * 8);
         label(c, x, 118, name, 12, dim, false);
-        label(c, x + 21, 117, fmt(c, "{d:.2}", .{value}), 13, ink, true);
+        label(c, x + 21, 117, opt.number(c, value), 13, ink, true);
     }
-    label(c, 418, 117, fmt(c, "VOL {d:.2}M", .{b.v / 1e6}), 13, dim, true);
+    label(c, 418 + f(opt.decimals -| 2) * 32, 117, fmt(c, "VOL {d:.2}M", .{b.v / 1e6}), 13, dim, true);
 }
 
 const TestBar = struct {
@@ -616,7 +628,7 @@ test "external levels and lines use full history indices without changing bar da
         .format_tick = Scene.tick,
         .domain = .{ .min = 6, .max = 10 },
         .lines = &.{line},
-        .levels = &.{.{ .name = "ref", .price = 8.5, .color = line.color }},
+        .levels = &.{.{ .name = "ref", .price = 8.5, .color = line.color, .index = 6 }},
         .markers = &.{
             .{ .index = 1, .price = 8, .color = line.color, .text = "before" },
             .{ .index = 5, .price = 9, .color = line.color, .text = "here" },
@@ -630,6 +642,10 @@ test "external levels and lines use full history indices without changing bar da
     scene.options.show_axis = false;
     tester.frame();
     try std.testing.expect(!tester.hasText("tick") and tester.hasText("custom —"));
+    scene.chart.period(2);
+    scene.chart.offset = 1;
+    tester.frame();
+    try std.testing.expect(!tester.hasText("ref 8.500") and tester.hasText("here"));
     try std.testing.expectEqual(@as(f32, 9), scene.history.bars[6].c);
 }
 

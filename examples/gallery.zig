@@ -328,13 +328,30 @@ pub const Scene = struct {
     fn events(s: *Scene, c: *Ctx) void {
         const t = s.theme();
         kit.notice(c, t, "尚有费用待核对", .warning);
-        const stream = ui.div(c).wFull().grow().column().p(12).scrollY();
+        const stream = ui.div(c).wFull().grow().column().p(12);
         defer stream.end();
-        kit.timeline(c, t, "10:32", "等待费用", "保留原始成交记录", .warning);
-        kit.timeline(c, t, "10:29", "部分成交", "委托 100 股，成交 50 股", .accent);
-        kit.timeline(c, t, "10:28", "已收到委托回报", "等待后续成交", .ok);
-        kit.timeline(c, t, "10:27", "行情恢复", "已收到最新报价", .ok);
-        kit.timeline(c, t, "10:26", "连接中断", "显示历史快照", .error_state);
+        const entries = [_]struct { Str, Str, Str, kit.Tone }{
+            .{ "10:32", "等待费用", "保留原始成交记录", .warning },
+            .{ "10:29", "部分成交", "委托 100 股，成交 50 股", .accent },
+            .{ "10:28", "已收到委托回报", "等待后续成交", .ok },
+            .{ "10:27", "行情恢复", "已收到最新报价", .ok },
+            .{ "10:26", "连接中断", "显示历史快照", .error_state },
+        };
+        const index = comptime blk: {
+            var heights = [_]f32{ 54, 54, 54, 78, 54 };
+            _ = kit.VariableList.indexInPlace(&heights);
+            break :blk heights;
+        };
+        const list = kit.VariableList{ .bottoms = &index };
+        var rows = list.rows(c, .{});
+        defer rows.end();
+        while (rows.next()) |item| {
+            const box = ui.div(c).wFull().h(item.height).column();
+            defer box.end();
+            if (item.index == 3) ui.text(c, "行情连接", .{ .size = 12, .color = t.muted });
+            const e = entries[item.index];
+            kit.timeline(c, t, e[0], e[1], e[2], e[3]);
+        }
     }
 
     fn account(s: *Scene, c: *Ctx, w: f32) void {
