@@ -23,6 +23,7 @@ pub const placeholder = widgets.placeholder;
 pub const search = widgets.search;
 pub const drawer = widgets.drawer;
 pub const Curve = @import("market.zig").Curve;
+pub const Scatter = @import("scatter.zig").Scatter;
 pub const depthRow = @import("market.zig").depthRow;
 const Color = ui.Color;
 const hex = Color.hex;
@@ -217,6 +218,7 @@ pub fn quoteRow(c: *ui.Context, cv: anytype, t: Theme, rect: ui.Rect, symbol: []
 
 test "close at the oldest and newest session stays visible" {
     _ = @import("grid.zig");
+    _ = @import("scatter.zig");
     _ = @import("workspace.zig");
     _ = widgets;
     _ = @import("market.zig");

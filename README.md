@@ -21,6 +21,7 @@ zig build gallery -Doptimize=ReleaseFast
 [FinUI Gallery](examples/gallery.zig) 使用[本地生成的示例数据](examples/fixtures.zig)，包括 12 个标的、每个标的 252 根日 K 和 10 万笔成交流水。运行时无需账户或行情连接。
 
 - **联动查看**　搜索 `MSFT` 并按回车，观察日 K、盘口和持仓选区同步切换。在图上用滚轮缩放，拖动平移，双击复位。
+- **按点查日期**　在「量价散点」中点击任意一点，切换到「日 K」或「收益对比」查看同一天。再次点击该点取消固定。
 - **复制表格**　打开「成交流水」，点击表头排序。选中一个单元格后，按住 `Shift` 用方向键扩选。按 `Ctrl+C` 或 `⌘C` 复制选区，再粘贴到电子表格中。
 - **调整布局**　将「五档盘口」标签拖到日 K 面板下边缘，让盘口显示在图表下方。拖动分隔线调整宽度，点击「还原布局」恢复初始位置。
 
@@ -32,6 +33,7 @@ zig build gallery -Doptimize=ReleaseFast
 | [`Grid`](src/grid.zig) | 按可见行列绘制，支持冻结列、调宽、换列、排序、弹性列、拖选、键盘选区和多格复制。 |
 | [`quoteRow` 和 `sparkline`](src/root.zig) | 在一行内显示代码、走势、最新价和涨跌幅，随可用宽度调整显示内容。 |
 | [`depthRow` 和 `Curve`](src/market.zig) | 绘制买卖盘深度和多条收益曲线。缺失数据处断开曲线，可点击固定日期查看读数。 |
+| [`Scatter`](src/scatter.zig) | 在两条连续数轴上绘制多组散点，按距离命中数据点，可按 ID 固定并联动其他视图。 |
 | [`Workspace`](src/workspace.zig) | 拖动标签换序、分栏或合并，调整面板大小，单独放大和还原面板。 |
 | [常用控件](src/widgets.zig) | 搜索框、按钮、徽标、状态提示、指标卡、事件时间线和详情侧栏。 |
 
@@ -120,6 +122,19 @@ chart.panelWith(c, bars, rect, theme, .{
 ```
 
 `values` 是与原始行情对齐的 `[]const ?f32`。空值和非有限值会断线。索引从完整输入的第 0 根开始，平移、压缩和截取历史窗口都不改变索引。图层只在本帧借用。用 `domain = .{ .min = 90, .max = 110 }` 固定价格范围，或让图表自动适配。水平线默认不拉伸价格范围，可用 `fit = true` 加入自动定标。`tick_count`、`format_tick`、`show_axis` 和 `show_close` 分别控制刻度数、刻度文字、价格轴和最后可见收盘线。
+
+### 散点图
+
+```zig
+scatter.panel(c, theme, rect, &.{
+    .{ .name = "样本", .color = theme.accent, .points = &.{
+        .{ .id = 42, .x = 1.25, .y = -2, .label = "A" },
+        .{ .id = 83, .x = 3.10, .y = 4, .label = "B" },
+    } },
+}, .{ .x = .{ .name = "X" }, .y = .{ .name = "Y" } });
+```
+
+每个点用跨序列唯一的 `u64` 标识，坐标是 `f64`。`scatter.cursor` 是当前悬停的 ID，`scatter.pinned` 是点击固定的 ID，可以和表格共用。两轴可独立设置 `domain` 和 `format`。默认自动定标，跳过非有限坐标。示例把点的 ID 映射到原始 K 线序号，再用 `chart.locate` 定位。
 
 ### 表格与工作区
 

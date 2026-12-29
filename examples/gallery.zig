@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
     try app.run();
 }
 
-const Panel = enum(u8) { chart, watch, depth, positions, returns, events, executions, account };
+const Panel = enum(u8) { chart, watch, depth, positions, returns, events, executions, account, scatter };
 const catalog = [_]ui.dock.PanelInfo{
     .{ .title = "日 K", .min_w = 320, .min_h = 270 },
     .{ .title = "自选行情", .min_w = 222, .min_h = 180 },
@@ -41,6 +41,7 @@ const catalog = [_]ui.dock.PanelInfo{
     .{ .title = "事件", .min_w = 207, .min_h = 160 },
     .{ .title = "成交流水", .min_w = 275, .min_h = 166 },
     .{ .title = "资金", .min_w = 210, .min_h = 180 },
+    .{ .title = "量价散点", .min_w = 285, .min_h = 170 },
 };
 
 fn panelId(p: Panel) Id {
@@ -57,6 +58,7 @@ fn layout() kit.Workspace {
     if (!tree.split(panelId(.watch), chart, .left)) unreachable;
     if (!tree.split(depth, chart, .right)) unreachable;
     if (!tree.tabBehind(panelId(.returns), chart)) unreachable;
+    if (!tree.tabBehind(panelId(.scatter), chart)) unreachable;
     if (!tree.tabBehind(panelId(.events), depth)) unreachable;
     if (!tree.tabBehind(panelId(.executions), positions)) unreachable;
     if (!tree.tabBehind(panelId(.account), depth)) unreachable;
@@ -75,6 +77,7 @@ pub const Scene = struct {
     ticker: usize = 0,
     chart: kit.Chart = .{},
     curve: kit.Curve = .{},
+    scatter: kit.Scatter = .{},
     light: bool = false,
     red: bool = false,
     opened: bool = false,
@@ -114,6 +117,7 @@ pub const Scene = struct {
         s.reveal_quote = true;
         s.chart.period(s.chart.count);
         s.curve = .{};
+        s.scatter = .{};
         s.level = null;
     }
 
@@ -172,8 +176,36 @@ pub const Scene = struct {
                 if (!was_open and s.opened) s.trade_drawer = trades;
             },
             .returns => s.returns(c, r),
+            .scatter => s.distribution(c, r),
             .events => s.events(c),
             .account => s.account(c, r.w),
+        }
+    }
+
+    fn distribution(s: *Scene, c: *Ctx, r: ui.Rect) void {
+        const t = s.theme();
+        const bars = &s.market.history[s.ticker].bars;
+        var points: [2][data.days]kit.Scatter.Point = undefined;
+        var counts = [_]usize{ 0, 0 };
+        for (bars[1..], 1..) |bar, i| {
+            const change = (bar.c / bars[i - 1].c - 1) * 100;
+            const side: usize = @intFromBool(change < 0);
+            points[side][counts[side]] = .{ .id = i, .x = bar.v / 1e6, .y = change, .label = bar.date };
+            counts[side] += 1;
+        }
+        const before = s.scatter.pinned;
+        s.scatter.panel(c, t, r, &.{
+            .{ .name = "上涨或持平", .color = t.up, .points = points[0][0..counts[0]] },
+            .{ .name = "下跌", .color = t.down, .points = points[1][0..counts[1]] },
+        }, .{ .x = .{ .name = "成交量（百万股）" }, .y = .{ .name = "日涨跌幅（%）" } });
+        if (s.scatter.pinned != before) {
+            if (s.scatter.pinned) |i| {
+                s.chart.locate(@intCast(i), bars.len);
+                s.curve.pinned = @intCast(i);
+            } else {
+                s.chart.pinned = null;
+                s.curve.pinned = null;
+            }
         }
     }
 
