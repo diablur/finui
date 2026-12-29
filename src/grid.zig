@@ -11,6 +11,7 @@ pub const Column = struct {
     min_width: f32 = 60,
     max_width: f32 = 600,
     resizable: bool = true,
+    fill: bool = false,
 };
 
 pub const Cell = struct {
@@ -32,7 +33,23 @@ const Layout = struct {
     fn init(c: *ui.Context, g: *Grid, cols: []const Column, w: f32) Layout {
         const edges = c.alloc().alloc(f32, cols.len + 1) catch unreachable;
         edges[0] = 0;
-        for (cols, 0..) |col, j| edges[j + 1] = edges[j] + g.width(col, j);
+        var free = w;
+        var fill_count: usize = 0;
+        for (0..cols.len) |pos| {
+            const j = g.logical(pos);
+            const col = cols[j];
+            const fluid = col.fill and !g.overridden(col, j);
+            edges[pos + 1] = if (fluid) col.min_width else g.width(col, j);
+            if (fluid) fill_count += 1;
+            free -= edges[pos + 1];
+        }
+        const extra = @max(0, free) / kit.chart.f(@max(1, fill_count));
+        for (0..cols.len) |pos| {
+            const j = g.logical(pos);
+            if (cols[j].fill and !g.overridden(cols[j], j))
+                edges[pos + 1] = @min(cols[j].max_width, edges[pos + 1] + extra);
+            edges[pos + 1] += edges[pos];
+        }
         const overflow = edges[cols.len] - w;
         const max_x = if (overflow > 0.01) overflow else 0;
         var fixed = @min(g.frozen, cols.len);
@@ -58,7 +75,7 @@ const Layout = struct {
 
 const Address = struct { id: u64, index: usize, column: usize };
 
-const Range = struct {
+pub const Range = struct {
     top: usize,
     bottom: usize,
     first: usize,
@@ -71,6 +88,35 @@ const Range = struct {
 
 pub const Grid = struct {
     pub const Sort = struct { column: usize, descending: bool = true };
+
+    /// Store one value per schema in the host layout, never row contents or selection.
+    pub fn Preferences(comptime n: usize) type {
+        return struct {
+            widths: [n]f32 = @splat(0),
+            order: [n]usize = identity(),
+
+            fn identity() [n]usize {
+                var result: [n]usize = undefined;
+                for (&result, 0..) |*item, i| item.* = i;
+                return result;
+            }
+
+            pub fn valid(p: *const @This(), frozen: usize) bool {
+                var seen: [n]bool = @splat(false);
+                for (p.order, p.widths, 0..) |j, width_px, i| {
+                    if (j >= n or seen[j] or (i < frozen and j != i)) return false;
+                    if (width_px < 0 or !std.math.isFinite(width_px)) return false;
+                    seen[j] = true;
+                }
+                return true;
+            }
+
+            pub fn bind(p: *@This(), g: *Grid) void {
+                g.widths = &p.widths;
+                g.order = &p.order;
+            }
+        };
+    }
     /// Keep this index in the dataset's arena. Advance revision when the filter or rows change.
     pub const RowIndex = struct {
         storage: []usize = &.{},
@@ -100,6 +146,7 @@ pub const Grid = struct {
     scroll_to: ?f32 = null,
     /// Keep the override buffer in the caller's state. Zero uses Column.width.
     widths: []f32 = &.{},
+    order: []usize = &.{},
     frozen: usize = 0,
     scroll_x: f32 = 0,
     column: usize = 0,
@@ -108,6 +155,15 @@ pub const Grid = struct {
     resize: ?struct { index: usize, x: f32, width: f32 } = null,
     pan: ?struct { x: f32, scroll: f32 } = null,
     refocus: bool = false,
+    reorder: ?struct { from: usize, x: f32, moving: bool = false } = null,
+    drag: ?struct { start: Address, moved: bool = false } = null,
+
+    pub fn resetColumns(g: *Grid) void {
+        g.resetWidths();
+        for (g.order, 0..) |*j, i| j.* = i;
+        g.reorder = null;
+        g.anchor = null;
+    }
 
     pub fn resetWidths(g: *Grid) void {
         @memset(g.widths, 0);
@@ -119,6 +175,7 @@ pub const Grid = struct {
         g.selected = null;
         g.anchor = null;
         g.column = 0;
+        g.drag = null;
     }
 
     /// Resolve the stable ID against the current display order, including off-screen rows.
@@ -131,13 +188,22 @@ pub const Grid = struct {
         return g.row_hint;
     }
 
+    pub fn logical(g: *const Grid, visual: usize) usize {
+        return if (g.order.len == 0) visual else g.order[visual];
+    }
+
+    fn overridden(g: *const Grid, col: Column, j: usize) bool {
+        return col.resizable and j < g.widths.len and g.widths[j] != 0;
+    }
+
     fn width(g: *const Grid, col: Column, j: usize) f32 {
-        if (j >= g.widths.len or g.widths[j] == 0 or !col.resizable) return col.width;
+        if (!g.overridden(col, j)) return col.width;
         return std.math.clamp(g.widths[j], col.min_width, col.max_width);
     }
 
     /// Apply a changed sort to the source before calling rows in this frame.
     pub fn header(g: *Grid, c: *ui.Context, t: kit.Theme, cols: []const Column, w: f32) bool {
+        std.debug.assert(g.order.len == 0 or g.order.len == cols.len);
         const head = ui.div(c).w(w).h(g.row_height).clip().bg(t.surface);
         defer head.end();
         if (!c.input.down or c.input.pointer_cancelled) {
@@ -152,6 +218,11 @@ pub const Grid = struct {
             }
         }
         const l = Layout.init(c, g, cols, w);
+        if (c.input.pointer_cancelled or (!c.input.down and !c.input.released)) g.reorder = null;
+        if (g.reorder) |*drag| {
+            if (@abs(drag.x - c.input.mouse.x) > 4) drag.moving = true;
+        }
+        const moving = g.reorder != null and g.reorder.?.moving;
         if (l.max_x > 0) {
             c.wants_wheel = true;
             if (head.hovered()) g.scroll_x = std.math.clamp(g.scroll_x - c.input.scroll.x, 0, l.max_x);
@@ -161,17 +232,20 @@ pub const Grid = struct {
             var strip = Strip.init(c, l, fixed, g.row_height, g.scroll_x) orelse continue;
             defer strip.box.end();
             while (strip.next()) |slot| {
-                const j = slot.index;
+                const j = g.logical(slot.index);
                 const col = cols[j];
                 ui.keyInt(c, j);
                 const field = slot.open(c, g.row_height, col.numeric);
                 defer field.end();
                 const sorted = g.sort != null and g.sort.?.column == j;
-                if (col.sortable) {
+                const movable = g.order.len != 0 and slot.index >= g.frozen;
+                if (col.sortable or movable) {
                     _ = field.control();
                     const hit = c.interact(field.index, .{ .focusable = true });
                     if (hit.hovered) _ = field.bg(t.hover);
-                    if (hit.clicked) {
+                    if (movable and hit.pressed and c.input.pressed)
+                        g.reorder = .{ .from = slot.index, .x = c.input.mouse.x };
+                    if (hit.clicked and col.sortable and !moving) {
                         g.sort = .{ .column = j, .descending = !sorted or !g.sort.?.descending };
                         g.anchor = null;
                         g.scroll_to = 0;
@@ -182,36 +256,72 @@ pub const Grid = struct {
                 }
                 ui.text(c, col.title, .{ .size = 12, .color = if (sorted) t.fg else t.muted, .truncate = .ellipsis });
                 if (sorted) ui.text(c, if (g.sort.?.descending) " ↓" else " ↑", .{ .size = 12, .color = t.accent });
-                if (j < g.widths.len and col.resizable) g.grip(c, t, slot);
+                if (j < g.widths.len and col.resizable) g.grip(c, t, slot, j);
             }
         }
         separator(c, t, l, g.row_height);
+        if (moving) {
+            if (c.rects.get(head.id())) |rect| g.dragColumn(c, t, l, rect);
+        }
+        if (c.input.released) g.reorder = null;
         return changed;
     }
 
-    fn grip(g: *Grid, c: *ui.Context, t: kit.Theme, slot: Slot) void {
+    fn dragColumn(g: *Grid, c: *ui.Context, t: kit.Theme, l: Layout, rect: ui.Rect) void {
+        c.cursor = .closed_hand;
+        const from = g.reorder.?.from;
+        const mouse = c.input.mouse;
+        if (mouse.y < rect.y - 12 or mouse.y > rect.y + rect.h + 12) return;
+        const x = mouse.x - rect.x;
+        g.scroll_x = edgeScroll(c, x, l.width, g.scroll_x, l.max_x);
+        const at = x + g.scroll_x;
+        var gap = g.frozen;
+        while (gap < g.order.len and at > (l.edges[gap] + l.edges[gap + 1]) / 2) gap += 1;
+        const line_x = std.math.clamp(l.edges[gap] - g.scroll_x, l.divider, l.width);
+        ui.div(c).absolute().offset(@max(0, line_x - 2), 0).w(2).h(g.row_height).bg(t.accent).end();
+        if (!c.input.released) return;
+        const to = if (gap > from) gap - 1 else gap;
+        const before = g.logical(g.column);
+        if (to != from) {
+            const item = g.order[from];
+            if (from < to) {
+                std.mem.copyForwards(usize, g.order[from..to], g.order[from + 1 .. to + 1]);
+            } else {
+                std.mem.copyBackwards(usize, g.order[to + 1 .. from + 1], g.order[to..from]);
+            }
+            g.order[to] = item;
+            g.column = std.mem.indexOfScalar(usize, g.order, before).?;
+            g.anchor = null;
+            g.refocus = true;
+            c.changed = true;
+        }
+    }
+
+    fn grip(g: *Grid, c: *ui.Context, t: kit.Theme, slot: Slot, j: usize) void {
         const r = ui.div(c).absolute().offset(slot.w - Slot.inset - 8, 0).w(8).h(g.row_height).center();
         defer r.end();
         c.adjustable(r.index, .{ .role = .splitter, .label = "Column width" });
         const it = r.interaction();
         if (it.pressed and g.resize == null) {
-            g.resize = .{ .index = slot.index, .x = c.input.mouse.x, .width = slot.w };
+            g.reorder = null;
+            g.resize = .{ .index = j, .x = c.input.mouse.x, .width = slot.w };
             g.refocus = true;
         }
         if (it.double_clicked) {
-            g.widths[slot.index] = 0;
+            g.widths[j] = 0;
             c.changed = true;
         }
         if (it.a11y_step != 0) {
-            g.widths[slot.index] = @max(1, slot.w + @as(f32, @floatFromInt(it.a11y_step)) * 12);
+            g.widths[j] = @max(1, slot.w + @as(f32, @floatFromInt(it.a11y_step)) * 12);
             c.changed = true;
         }
-        const hot = it.hovered or (g.resize != null and g.resize.?.index == slot.index);
+        const hot = it.hovered or (g.resize != null and g.resize.?.index == j);
         if (hot) c.cursor = .resize_left_right;
         ui.div(c).w(if (hot) 2 else 1).h(g.row_height * 0.48).bg(if (hot) t.accent else t.line).end();
     }
 
     /// id(index) is durable across sorting. cell(context, index, column) is lazy.
+    /// Returns an activated row. A range selection never activates its endpoint.
     pub fn rows(g: *Grid, c: *ui.Context, t: kit.Theme, cols: []const Column, w: f32, h: f32, count: usize, source: anytype) ?u64 {
         const box = ui.div(c).w(w).h(h).column().clip();
         defer box.end();
@@ -232,10 +342,23 @@ pub const Grid = struct {
         if (count == 0 or cols.len == 0) g.clearSelection();
         if (g.column >= cols.len) g.column = 0;
         const list_id = c.peekId(null);
+        if (c.input.pointer_cancelled) g.drag = null;
+        if (g.drag != null and it.rect != null and body_h > 0)
+            g.extendDrag(c, l, it.rect.?, body_h, ui.scrollOffset(c, list_id, .y), count, source);
         if (it.focused and count > 0 and cols.len > 0) {
             const copy = c.copy_requested or c.shortcut(.{ .key = 'c', .cmd = true });
-            if (copy) {
+            if (it.clicked and !c.input.released and !c.input.shift) {
+                // NanoUI folds Return, Space and accessibility activation into clicked.
+                if (g.selectedIndex(count, source) != null) {
+                    g.anchor = null;
+                    clicked = g.selected;
+                }
+            } else if (copy) {
                 if (g.copySelection(c, count, cols.len, source)) c.copy_done = true;
+            } else if (c.shortcut(.{ .key = 'a', .cmd = true }) or selectAllRequested(c)) {
+                g.choose(0, source.id(0), 0, false);
+                g.choose(count - 1, source.id(count - 1), cols.len - 1, true);
+                c.changed = true;
             } else if (c.input.key != null or navigationShortcut(c)) {
                 clicked = g.move(c, l, count, body_h, ui.scrollOffset(c, list_id, .y), source);
             }
@@ -249,12 +372,19 @@ pub const Grid = struct {
             const row = ui.div(c).w(w).h(g.row_height).control();
             defer row.end();
             const hit = row.interaction();
-            if (hit.clicked) {
+            if (hit.pressed and c.input.pressed) {
+                const x = c.input.mouse.x - hit.rect.?.x;
+                if (l.column(x, g.scroll_x)) |j| {
+                    g.drag = .{ .start = .{ .id = id, .index = i, .column = j } };
+                    ui.focusId(c, box.id());
+                }
+            }
+            if (hit.clicked and (g.drag == null or !g.drag.?.moved)) {
                 const x = c.input.mouse.x - (hit.rect orelse ui.Rect{}).x;
                 g.choose(i, id, l.column(x, g.scroll_x) orelse 0, c.input.shift);
                 ui.focusId(c, box.id());
                 c.changed = true;
-                clicked = id;
+                if (!c.input.shift) clicked = id;
             }
             const active = g.selected == id;
             if (active) g.row_hint = i;
@@ -263,20 +393,56 @@ pub const Grid = struct {
                 var strip = Strip.init(c, l, fixed, g.row_height, g.scroll_x) orelse continue;
                 defer strip.box.end();
                 while (strip.next()) |slot| {
-                    const j = slot.index;
+                    const j = g.logical(slot.index);
                     const col = cols[j];
                     const field = slot.open(c, g.row_height, col.numeric);
                     defer field.end();
-                    if (range != null and range.?.includes(i, j)) _ = field.bg(t.selected);
-                    if (active and j == g.column and it.focused) _ = field.border(t.accent);
+                    if (range != null and range.?.includes(i, slot.index)) _ = field.bg(t.selected);
+                    if (active and slot.index == g.column and it.focused) _ = field.border(t.accent);
                     slot.drawCell(c, t, field, strip.size, col.numeric, source.cell(c, i, j));
                 }
             }
             separator(c, t, l, g.row_height);
         }
         list.end();
+        if (!c.input.down) g.drag = null;
         if (bar_h != 0) g.scrollbar(c, t, l, bar_h);
         return clicked;
+    }
+
+    fn selectAllRequested(c: *ui.Context) bool {
+        for (c.input.ops) |op| if (op == .command and op.command == .select_all) return true;
+        return false;
+    }
+
+    fn edgeScroll(c: *ui.Context, p: f32, size: f32, current: f32, limit: f32) f32 {
+        if (!c.input.down or limit == 0) return current;
+        const beyond = p - std.math.clamp(p, 0, size);
+        if (beyond == 0) return current;
+        const speed = std.math.clamp(beyond * 14, -1500, 1500);
+        const next = std.math.clamp(current + speed * @min(0.05, c.frame_time), 0, limit);
+        if (next != current) c.animating = true;
+        return next;
+    }
+
+    fn extendDrag(g: *Grid, c: *ui.Context, l: Layout, rect: ui.Rect, h: f32, scroll: f32, count: usize, source: anytype) void {
+        const x = c.input.mouse.x - rect.x;
+        const y = c.input.mouse.y - rect.y;
+        const top = edgeScroll(c, y, h, scroll, @max(0, f(count) * g.row_height - h));
+        if (top != scroll) g.scroll_to = top;
+        g.scroll_x = edgeScroll(c, x, l.width, g.scroll_x, l.max_x);
+        const at = top + std.math.clamp(y, 0, @max(0, h - 0.01));
+        const i = @min(count - 1, @as(usize, @intFromFloat(at / g.row_height)));
+        const j = l.column(std.math.clamp(x, 0, @max(0, l.width - 0.01)), g.scroll_x) orelse l.edges.len - 2;
+        const start = g.drag.?.start;
+        if (!g.drag.?.moved) {
+            if (i == start.index and j == start.column) return;
+            g.drag.?.moved = true;
+            g.anchor = start;
+        }
+        const id = source.id(i);
+        if (g.selected != id or g.column != j) c.changed = true;
+        g.choose(i, id, j, true);
     }
 
     fn scrollbar(g: *Grid, c: *ui.Context, t: kit.Theme, l: Layout, h: f32) void {
@@ -371,10 +537,11 @@ pub const Grid = struct {
         l.reveal(j, &g.scroll_x);
         c.input.key = null;
         c.changed = true;
+        if (c.input.shift or key == .left or key == .right) return null;
         return g.selected;
     }
 
-    fn selectedRange(g: *Grid, count: usize, columns: usize, source: anytype) ?Range {
+    pub fn selectedRange(g: *Grid, count: usize, columns: usize, source: anytype) ?Range {
         if (g.column >= columns) return null;
         const i = g.selectedIndex(count, source) orelse return null;
         var r = Range{ .top = i, .bottom = i, .first = g.column, .last = g.column };
@@ -404,7 +571,7 @@ pub const Grid = struct {
             if (i != r.top) out.append(alloc, '\n') catch return false;
             for (r.first..r.last + 1) |j| {
                 if (j != r.first) out.append(alloc, '\t') catch return false;
-                const cell: Cell = source.cell(c, i, j);
+                const cell: Cell = source.cell(c, i, g.logical(j));
                 const value = cell.copy orelse cell.text;
                 if (r.top == r.bottom and r.first == r.last or std.mem.indexOfAny(u8, value, "\t\r\n\"") == null) {
                     out.appendSlice(alloc, value) catch return false;
@@ -525,6 +692,7 @@ test "virtual viewport keeps a stable ID across sort and scroll" {
 const TableScene = struct {
     table: Grid = .{ .frozen = 1 },
     sizes: [5]f32 = @splat(0),
+    activated: usize = 0,
     calls: usize = 0,
     count: usize = 100_000,
     removed: bool = false,
@@ -556,7 +724,7 @@ const TableScene = struct {
         const t = kit.Theme.dark;
         s.calls = 0;
         _ = s.table.header(c, t, &cols, c.size.w);
-        _ = s.table.rows(c, t, &cols, c.size.w, c.size.h - 32, s.count, s);
+        if (s.table.rows(c, t, &cols, c.size.w, c.size.h - 32, s.count, s) != null) s.activated += 1;
     }
     fn start(s: *TableScene, t: *ui.Tester) !void {
         try t.init(std.testing.allocator, .init(s, TableScene.view), .{ .width = 280, .height = 204 });
@@ -717,4 +885,78 @@ test "Shift range copies TSV, cursor reveals the end, empty table clears selecti
     s.count = 0;
     t.frame();
     try std.testing.expect(s.table.selected == null and s.calls == 0);
+}
+
+test "drag, edge scroll, shift and select-all do not activate rows or materialize the selection" {
+    var s = TableScene{};
+    var t: ui.Tester = undefined;
+    try s.start(&t);
+    defer t.deinit();
+    t.drag(45, 48, 132, 85);
+    t.textOps(&.{.{ .command = .copy }});
+    try std.testing.expectEqualStrings("S0\t0.25\nS1\t1.25", t.clipboard.items);
+    t.drag(45, 48, 230, 48);
+    t.textOps(&.{.{ .command = .copy }});
+    try std.testing.expectEqualStrings("S0\t0.25\tC2-0", t.clipboard.items);
+    t.down(130, 48);
+    t.moveTo(350, 256);
+    t.advance(0.4);
+    t.up();
+    const r = s.table.selectedRange(s.count, 5, &s).?;
+    try std.testing.expect(r.top == 0 and r.bottom > 5 and r.first == 1 and r.last > 2);
+    try std.testing.expect(t.shortcut(.{ .cmd = true, .key = 'a' }));
+    try std.testing.expectEqual(Range{ .top = 0, .bottom = 99999, .first = 0, .last = 4 }, s.table.selectedRange(s.count, 5, &s).?);
+    try std.testing.expect(s.calls < 60 and s.activated == 0);
+    t.click(60, 48);
+    t.ctx.input.shift = true;
+    t.click(127, 80);
+    t.key(.down);
+    t.ctx.input.shift = false;
+    t.key(.right);
+    try std.testing.expectEqual(1, s.activated);
+    t.key(.enter);
+    try std.testing.expectEqual(2, s.activated);
+}
+
+test "header drag preserves logical sort, width, cursor and visual TSV order" {
+    var s = TableScene{};
+    var p = Grid.Preferences(5){};
+    p.bind(&s.table);
+    var t: ui.Tester = undefined;
+    try s.start(&t);
+    defer t.deinit();
+    t.resize(535, 204);
+    t.click(120, 50);
+    t.drag(130, 15, 260, 15);
+    try std.testing.expectEqual([_]usize{ 0, 2, 1, 3, 4 }, p.order);
+    try std.testing.expect(s.table.column == 2 and s.table.sort == null and p.valid(1));
+    t.drag(100, 48, 260, 48);
+    t.textOps(&.{.{ .command = .copy }});
+    try std.testing.expectEqualStrings("C2-0\t0.25", t.clipboard.items);
+    t.click(130, 15);
+    try std.testing.expectEqual(2, s.table.sort.?.column);
+    t.drag(177, 15, 206, 15);
+    try std.testing.expectEqual(129, s.sizes[2]);
+    t.drag(262, 15, 10, 15);
+    try std.testing.expectEqual([_]usize{ 0, 1, 2, 3, 4 }, p.order);
+    p.order = .{ 1, 0, 2, 3, 4 };
+    try std.testing.expect(!p.valid(1));
+    p.order = .{ 0, 3, 2, 3, 4 };
+    try std.testing.expect(!p.valid(1));
+    s.table.resetColumns();
+    try std.testing.expect(p.valid(1) and s.sizes[2] == 0);
+}
+
+test "fluid columns fill spare space and yield to a manual width" {
+    var s = TableScene{};
+    var t: ui.Tester = undefined;
+    try s.start(&t);
+    defer t.deinit();
+    var cols = TableScene.cols;
+    cols[2].fill = true;
+    const l = Layout.init(&t.ctx, &s.table, &cols, 630);
+    try std.testing.expectEqual(430, l.edges[3]);
+    try std.testing.expectEqual(630, l.edges[5]);
+    s.sizes[2] = 95;
+    try std.testing.expectEqual(475, Layout.init(&t.ctx, &s.table, &cols, 630).edges[5]);
 }

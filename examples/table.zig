@@ -8,7 +8,7 @@ const Str = []const u8;
 
 const positions = [_]kit.Column{
     .{ .title = "标的", .width = 104, .min_width = 88 },
-    .{ .title = "名称", .width = 125 },
+    .{ .title = "名称", .width = 125, .min_width = 125, .fill = true },
     .{ .title = "股数", .width = 86, .numeric = true },
     .{ .title = "现价", .width = 114, .numeric = true },
     .{ .title = "近 21 日", .width = 112, .numeric = true },
@@ -34,12 +34,12 @@ const executions = [_]kit.Column{
     .{ .title = "回报状态", .width = 140 },
     .{ .title = "费用", .width = 105, .numeric = true, .sortable = false },
     .{ .title = "币种", .width = 90, .sortable = false },
-    .{ .title = "来源", .width = 132, .sortable = false },
+    .{ .title = "来源", .width = 132, .min_width = 132, .fill = true, .sortable = false },
 };
 
 pub const Table = struct {
     grid: kit.Grid = .{ .frozen = 1, .row_height = 31 },
-    widths: [positions.len]f32 = @splat(0),
+    prefs: kit.Grid.Preferences(positions.len) = .{},
     market: *const data.Market,
     order: []usize,
     trades: bool,
@@ -150,16 +150,16 @@ pub const Table = struct {
     pub fn draw(s: *Table, c: *ui.Context, t: kit.Theme, r: ui.Rect, open: *bool) ?usize {
         s.t = t;
         const cols = if (s.trades) &executions else &positions;
-        s.grid.widths = &s.widths;
+        s.prefs.bind(&s.grid);
         const enabled = s.grid.selected != null;
         const tools = ui.div(c).wFull().h(36).px(12).row().gap(8).itemsCenter().clip();
         ui.text(c, if (s.trades) "100,000 笔" else c.print("{d} 项", .{s.order.len}), .{ .size = 12, .color = t.muted });
         if (r.w >= 730) {
             ui.div(c).w(1).h(13).bg(t.line).end();
-            ui.text(c, "首列固定    ·    拖动列边界调宽    ·    Shift 连选", .{ .size = 12, .color = t.muted });
+            ui.text(c, "首列固定    ·    拖表头换列    ·    拖选复制", .{ .size = 12, .color = t.muted });
         }
         ui.div(c).grow().end();
-        if (r.w >= 470 and kit.button(c, t, "还原列宽", .{ .variant = .ghost, .height = 26 })) s.grid.resetWidths();
+        if (r.w >= 470 and kit.button(c, t, "还原表格", .{ .variant = .ghost, .height = 26 })) s.grid.resetColumns();
         if (r.w >= 328 and kit.button(c, t, if (s.copied) "已复制" else "复制选区", .{ .height = 26, .enabled = enabled })) {
             s.copied = s.grid.copySelection(c, s.order.len, cols.len, s);
         }

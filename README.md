@@ -29,7 +29,7 @@ zig build gallery -Doptimize=ReleaseFast
 | 组件 | 功能 |
 | --- | --- |
 | [`Chart` 和 `History`](src/chart.zig) | K 线、成交量、外部曲线、水平价位、事件标记、十字线和日期定位。缩小时合并相邻 K 线，保留区间开高低收与总成交量。 |
-| [`Grid`](src/grid.zig) | 按可见行列绘制，支持固定表头、冻结前几列、拖动调宽、排序、键盘选区和多格复制。 |
+| [`Grid`](src/grid.zig) | 按可见行列绘制，支持冻结列、调宽、换列、排序、弹性列、拖选、键盘选区和多格复制。 |
 | [`quoteRow` 和 `sparkline`](src/root.zig) | 在一行内显示代码、走势、最新价和涨跌幅，随可用宽度调整显示内容。 |
 | [`depthRow` 和 `Curve`](src/market.zig) | 绘制买卖盘深度和多条收益曲线。缺失数据处断开曲线，可点击固定日期查看读数。 |
 | [`Workspace`](src/workspace.zig) | 拖动标签换序、分栏或合并，调整面板大小，单独放大和还原面板。 |
@@ -125,6 +125,8 @@ chart.panelWith(c, bars, rect, theme, .{
 
 - [表格示例](examples/table.zig) 演示如何通过 `id(i)` 和 `cell(c, i, j)` 提供数据。用稳定 ID 标识记录，排序后仍能选中同一条。`Grid.header` 返回 `true` 时，先更新行顺序，再调用 `Grid.rows`。
 - `Cell.text` 控制显示内容，`Cell.copy` 可单独指定复制的文本。例如，表格显示 `$1,234.50`，复制时得到 `1234.50`。多格复制按当前行列顺序输出制表符分隔的文本。
+- 拖动鼠标框选，越过边缘会自动滚动。Shift 可扩选，Ctrl / Cmd + A 全选，Ctrl / Cmd + C 复制。只有单击、纵向键盘导航和回车激活记录，框选和复制不会触发联动。用 `selectedRange` 读取当前选区。
+- 每种表格在应用中保存一个 `Grid.Preferences(列数)`，从文件恢复时先检查 `prefs.valid(grid.frozen)`。绘制表头前调用 `prefs.bind(&grid)`，拖表头换列，拖分隔线调宽。冻结列不能移动。排序和取值仍用原始列号。`resetColumns()` 恢复原顺序与宽度。设置 `Column.fill = true` 可让未手动调宽的列从 `min_width` 开始平分空余宽度。
 - `Grid.RowIndex` 可缓存筛选和排序结果。用数据快照的 arena 分配索引，让它在多次重绘之间保持有效。数据或筛选条件改变时递增 `revision`。
 - [工作台示例](examples/gallery.zig) 用 `Workspace.init(tree)` 创建布局，通过 `panel(c, id, rect)` 绘制各组当前可见的面板。布局保存方式由应用决定。
 
