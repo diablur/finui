@@ -33,22 +33,27 @@ const Layout = struct {
     fn init(c: *ui.Context, g: *Grid, cols: []const Column, w: f32) Layout {
         const edges = c.alloc().alloc(f32, cols.len + 1) catch unreachable;
         edges[0] = 0;
-        var free = w;
         var fill_count: usize = 0;
         for (0..cols.len) |pos| {
             const j = g.logical(pos);
             const col = cols[j];
-            const fluid = col.fill and !g.overridden(col, j);
-            edges[pos + 1] = if (fluid) col.min_width else g.width(col, j);
-            if (fluid) fill_count += 1;
-            free -= edges[pos + 1];
+            const width = if (g.overridden(col, j))
+                std.math.clamp(g.widths[j], col.min_width, col.max_width)
+            else if (col.fill) blk: {
+                fill_count += 1;
+                break :blk col.min_width;
+            } else col.width;
+            edges[pos + 1] = edges[pos] + width;
         }
-        const extra = @max(0, free) / kit.chart.f(@max(1, fill_count));
-        for (0..cols.len) |pos| {
-            const j = g.logical(pos);
-            if (cols[j].fill and !g.overridden(cols[j], j))
-                edges[pos + 1] = @min(cols[j].max_width, edges[pos + 1] + extra);
-            edges[pos + 1] += edges[pos];
+        if (fill_count > 0 and w > edges[cols.len]) {
+            const extra = (w - edges[cols.len]) / f(fill_count);
+            var shift: f32 = 0;
+            for (edges[1..], 0..) |*right, pos| {
+                const j = g.logical(pos);
+                const col = cols[j];
+                if (col.fill and !g.overridden(col, j)) shift += @min(extra, col.max_width - col.min_width);
+                right.* += shift;
+            }
         }
         const overflow = edges[cols.len] - w;
         const max_x = if (overflow > 0.01) overflow else 0;
@@ -59,10 +64,23 @@ const Layout = struct {
         return .{ .edges = edges, .fixed = fixed, .divider = edges[fixed], .width = w, .max_x = max_x };
     }
 
+    fn endsBefore(x: f32, right: f32) bool {
+        return right <= x;
+    }
+
     fn column(l: Layout, x: f32, dx: f32) ?usize {
         const p = if (x < l.divider) x else x + dx;
-        for (l.edges[1..], 0..) |right, j| if (p < right) return j;
-        return null;
+        const j = std.sort.partitionPoint(f32, l.edges[1..], p, endsBefore);
+        return if (j < l.edges.len - 1) j else null;
+    }
+
+    fn strips(l: Layout, dx: f32) [2]Strip {
+        const end = l.edges.len - 1;
+        const first = if (dx == 0) l.fixed else l.column(l.divider, dx) orelse end;
+        return .{
+            .{ .edges = l.edges, .j = 0, .end = l.fixed, .x = 0, .offset = 0, .size = l.divider },
+            .{ .edges = l.edges, .j = first, .end = end, .x = l.divider, .offset = l.divider + dx, .size = l.width - l.divider },
+        };
     }
 
     fn reveal(l: Layout, j: usize, dx: *f32) void {
@@ -120,13 +138,16 @@ pub const Grid = struct {
     /// Keep this index in the dataset's arena. Advance revision when the filter or rows change.
     pub const RowIndex = struct {
         storage: []usize = &.{},
+        source_count: usize = 0,
         rows: []usize = &.{},
         revision: ?u64 = null,
         sort: ?Sort = null,
 
         pub fn update(index: *RowIndex, arena: std.mem.Allocator, count: usize, revision: u64, sort: ?Sort, source: anytype) !bool {
-            if (index.revision == revision and index.storage.len == count and std.meta.eql(index.sort, sort)) return false;
-            if (index.storage.len != count) index.storage = try arena.alloc(usize, count);
+            if (index.revision == revision and index.source_count == count and std.meta.eql(index.sort, sort)) return false;
+            if (count > index.storage.len)
+                index.storage = try arena.realloc(index.storage, @max(count, index.storage.len * 2));
+            index.source_count = count;
             var n: usize = 0;
             for (0..count) |row| {
                 if (!source.include(row)) continue;
@@ -196,11 +217,6 @@ pub const Grid = struct {
         return col.resizable and j < g.widths.len and g.widths[j] != 0;
     }
 
-    fn width(g: *const Grid, col: Column, j: usize) f32 {
-        if (!g.overridden(col, j)) return col.width;
-        return std.math.clamp(g.widths[j], col.min_width, col.max_width);
-    }
-
     /// Apply a changed sort to the source before calling rows in this frame.
     pub fn header(g: *Grid, c: *ui.Context, t: kit.Theme, cols: []const Column, w: f32) bool {
         std.debug.assert(g.order.len == 0 or g.order.len == cols.len);
@@ -228,9 +244,10 @@ pub const Grid = struct {
             if (head.hovered()) g.scroll_x = std.math.clamp(g.scroll_x - c.input.scroll.x, 0, l.max_x);
         }
         var changed = false;
-        for ([_]bool{ true, false }) |fixed| {
-            var strip = Strip.init(c, l, fixed, g.row_height, g.scroll_x) orelse continue;
-            defer strip.box.end();
+        for (l.strips(g.scroll_x)) |part| {
+            const clip = part.open(c, g.row_height) orelse continue;
+            defer clip.end();
+            var strip = part;
             while (strip.next()) |slot| {
                 const j = g.logical(slot.index);
                 const col = cols[j];
@@ -325,6 +342,10 @@ pub const Grid = struct {
     pub fn rows(g: *Grid, c: *ui.Context, t: kit.Theme, cols: []const Column, w: f32, h: f32, count: usize, source: anytype) ?u64 {
         const box = ui.div(c).w(w).h(h).column().clip();
         defer box.end();
+        if (cols.len == 0) {
+            g.clearSelection();
+            return null;
+        }
         if (g.refocus) {
             if (g.selected != null) ui.focusId(c, box.id());
             g.refocus = false;
@@ -339,13 +360,13 @@ pub const Grid = struct {
         const bar_h: f32 = if (l.max_x > 0) 12 else 0;
         const body_h = @max(0, h - bar_h);
         var clicked: ?u64 = null;
-        if (count == 0 or cols.len == 0) g.clearSelection();
+        if (count == 0) g.clearSelection();
         if (g.column >= cols.len) g.column = 0;
         const list_id = c.peekId(null);
         if (c.input.pointer_cancelled) g.drag = null;
         if (g.drag != null and it.rect != null and body_h > 0)
             g.extendDrag(c, l, it.rect.?, body_h, ui.scrollOffset(c, list_id, .y), count, source);
-        if (it.focused and count > 0 and cols.len > 0) {
+        if (it.focused and count > 0) {
             const copy = c.copy_requested or c.shortcut(.{ .key = 'c', .cmd = true });
             if (it.clicked and !c.input.released and !c.input.shift) {
                 // NanoUI folds Return, Space and accessibility activation into clicked.
@@ -364,6 +385,7 @@ pub const Grid = struct {
             }
         }
         const range = if (g.anchor != null) g.selectedRange(count, cols.len, source) else null;
+        const strips = l.strips(g.scroll_x);
         var list = ui.list(c, .{ .count = count, .row_height = g.row_height, .scroll_to = g.scroll_to, .width = .{ .px = w }, .height = .{ .px = body_h } });
         g.scroll_to = null;
         while (list.next()) |i| {
@@ -389,9 +411,10 @@ pub const Grid = struct {
             const active = g.selected == id;
             if (active) g.row_hint = i;
             _ = row.bg(if (active and range == null) t.selected else if (hit.hovered) t.hover else t.bg);
-            for ([_]bool{ true, false }) |fixed| {
-                var strip = Strip.init(c, l, fixed, g.row_height, g.scroll_x) orelse continue;
-                defer strip.box.end();
+            for (strips) |part| {
+                const clip = part.open(c, g.row_height) orelse continue;
+                defer clip.end();
+                var strip = part;
                 while (strip.next()) |slot| {
                     const j = g.logical(slot.index);
                     const col = cols[j];
@@ -627,30 +650,25 @@ const Slot = struct {
 };
 
 const Strip = struct {
-    box: ui.Div,
     edges: []const f32,
     j: usize,
     end: usize,
+    x: f32,
     offset: f32,
     size: f32,
 
-    fn init(c: *ui.Context, l: Layout, fixed: bool, h: f32, dx: f32) ?Strip {
-        const x = if (fixed) 0 else l.divider;
-        const w = if (fixed) l.divider else l.width - x;
-        if (w <= 0) return null;
-        const box = ui.div(c).absolute().offset(x, 0).w(w).h(h).clip();
-        return .{ .box = box, .edges = l.edges, .j = if (fixed) 0 else l.fixed, .end = if (fixed) l.fixed else l.edges.len - 1, .offset = if (fixed) 0 else x + dx, .size = w };
+    fn open(s: Strip, c: *ui.Context, h: f32) ?ui.Div {
+        if (s.size <= 0) return null;
+        return ui.div(c).absolute().offset(s.x, 0).w(s.size).h(h).clip();
     }
 
     fn next(s: *Strip) ?Slot {
-        while (s.j < s.end) {
-            const j = s.j;
-            s.j += 1;
-            const x = s.edges[j] - s.offset;
-            if (x >= s.size) return null;
-            if (s.edges[j + 1] > s.offset) return .{ .x = x, .index = j, .w = s.edges[j + 1] - s.edges[j] };
-        }
-        return null;
+        const j = s.j;
+        if (j >= s.end) return null;
+        const x = s.edges[j] - s.offset;
+        if (x >= s.size) return null;
+        s.j += 1;
+        return .{ .x = x, .index = j, .w = s.edges[j + 1] - s.edges[j] };
     }
 };
 
@@ -744,7 +762,7 @@ test "wide table locks the leading column and virtualizes both axes" {
     t.frame();
     try std.testing.expectEqual(@as(f32, 200), s.table.scroll_x);
     try std.testing.expectEqual(x, t.findText("S0").?.x);
-    try std.testing.expect(t.hasText("Memo") and t.hasText("C3-0") and !t.hasText("Cost"));
+    try std.testing.expect(t.hasText("Memo") and t.hasText("C3-0") and !t.hasText("Cost") and !t.hasText("Mark"));
     t.click(130, 48);
     try std.testing.expectEqual(@as(usize, 3), s.table.column);
     t.textOps(&.{.{ .command = .copy }});
@@ -766,6 +784,8 @@ test "resize handle doesn't sort and the selected key survives reordering" {
     try std.testing.expect(s.table.sort == null);
     t.drag(112, 15, 215, 15);
     try std.testing.expectEqual(@as(f32, 130), s.sizes[0]);
+    t.doubleClick(127, 15);
+    try std.testing.expect(s.sizes[0] == 0 and s.table.sort == null);
     s.table.resetWidths();
     t.frame();
     t.click(135, 45);
@@ -859,6 +879,13 @@ test "row index only filters and sorts again when its inputs change" {
     try std.testing.expect(try index.update(alloc, 4, 1, null, &source));
     try std.testing.expect(try index.update(alloc, 0, 1, null, &source));
     try std.testing.expect(index.rows.len == 0 and source.sorts == 3);
+    try std.testing.expect(try index.update(alloc, 5, 1, null, &source));
+    const buffer = index.storage.ptr;
+    try std.testing.expect(try index.update(alloc, 3, 1, null, &source));
+    try std.testing.expectEqualSlices(usize, &.{2}, index.rows);
+    try std.testing.expect(try index.update(alloc, 6, 1, null, &source));
+    try std.testing.expect(buffer == index.storage.ptr);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 3, 4, 5 }, index.rows);
 }
 
 test "Shift range copies TSV, cursor reveals the end, empty table clears selection" {

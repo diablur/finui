@@ -66,11 +66,13 @@ pub const Scatter = struct {
         if (r.w < 235 or r.h < 142) return kit.placeholder(c, t, "面板空间不足", "", .muted);
         var xs = Domain{};
         var ys = Domain{};
-        for (series) |group| {
+        const fixed = opt.x.domain != null and opt.y.domain != null;
+        bounds: for (series) |group| {
             for (group.points) |p| {
                 if (!finite(p)) continue;
                 xs.include(p.x);
                 ys.include(p.y);
+                if (fixed) break :bounds;
             }
         }
         if (xs.min > xs.max) {
@@ -79,7 +81,10 @@ pub const Scatter = struct {
         }
         xs = opt.x.domain orelse xs.padded();
         ys = opt.y.domain orelse ys.padded();
-        if (!xs.valid() or !ys.valid()) return kit.placeholder(c, t, "坐标范围无效", "", .muted);
+        if (!xs.valid() or !ys.valid()) {
+            s.pinned = null;
+            return kit.placeholder(c, t, "坐标范围无效", "", .muted);
+        }
 
         const plot = ui.Rect{ .x = 72, .y = 51, .w = r.w - 103, .h = r.h - 82 };
         const mouse = pt(c.input.mouse.x - r.x, c.input.mouse.y - r.y);
@@ -92,18 +97,21 @@ pub const Scatter = struct {
         var distance = opt.pick_radius * opt.pick_radius;
         var legend_x: f32 = 13;
         for (series) |group| {
-            const width = ui.measureText(c, group.name, .{ .size = 12, .weight = .medium }, null).w + 26;
-            if (legend_x + width <= r.w) {
-                cv.circle(pt(legend_x + 4, 15), 3.5, group.color);
-                label(c, legend_x + 14, 7, group.name, 12, t.fg, false);
+            if (legend_x < r.w) {
+                const width = ui.measureText(c, group.name, .{ .size = 12, .weight = .medium }, null).w + 26;
+                if (legend_x + width <= r.w) {
+                    cv.circle(pt(legend_x + 4, 15), 3.5, group.color);
+                    label(c, legend_x + 14, 7, group.name, 12, t.fg, false);
+                }
+                legend_x += width;
             }
-            legend_x += width;
+            const color = group.color.alpha(0.8);
             for (group.points) |p| {
-                if (!finite(p) or p.x < xs.min or p.x > xs.max or p.y < ys.min or p.y > ys.max) continue;
+                if (!(p.x >= xs.min and p.x <= xs.max and p.y >= ys.min and p.y <= ys.max)) continue;
                 const center = pt(plot.x + xs.unit(p.x) * plot.w, plot.y + (1 - ys.unit(p.y)) * plot.h);
                 const hit = Hit{ .item = p, .name = group.name, .color = group.color, .center = center };
                 if (s.pinned == p.id) pinned = hit;
-                cv.circle(center, group.radius, group.color.alpha(0.8));
+                cv.circle(center, group.radius, color);
                 if (!inside) continue;
                 const dx = mouse.x - center.x;
                 const dy = mouse.y - center.y;
@@ -219,4 +227,7 @@ test "scatter selects by distance and keeps the stable ID across reordering" {
     s.count = 0;
     t.frame();
     try std.testing.expect(s.plot.pinned == null and t.hasText("暂无有效观测"));
+    s.fixed = true;
+    t.frame();
+    try std.testing.expect(t.hasText("暂无有效观测"));
 }

@@ -39,29 +39,37 @@ pub const Workspace = struct {
             host: @TypeOf(host),
             reorder: ?struct { from: Id, to: Id, after: bool } = null,
             compact: bool = false,
+            widths: [@typeInfo(@FieldType(dock.Node, "tabs")).array.len]f32 = undefined,
+            extra: f32 = 0,
 
             pub fn tab(self: *@This(), ctx: *ui.Context, id: Id, state: dock.TabState) void {
                 const theme = self.t;
                 const label = self.ws.tree.title(id);
-                const text_width = ui.measureText(ctx, label, .{ .size = 13, .weight = .semibold }, null).w;
-                var w = text_width + 24;
-                if (!state.ghost) {
+                const style = ui.TextStyle{ .size = 13, .weight = .semibold };
+                var text_width: f32 = undefined;
+                var w: f32 = undefined;
+                if (state.ghost) {
+                    text_width = ui.measureText(ctx, label, style, null).w;
+                    w = text_width + 24;
+                } else {
                     const group = self.ws.tree.groupOf(id).?;
-                    const strip = self.ws.state.layout.group(group).?.header;
+                    const space = @max(0, self.ws.state.layout.group(group).?.header.w - 32);
                     const node = &self.ws.tree.nodes[group];
-                    const budget = @max(0, strip.w - 32) / kit.chart.f(node.tab_count);
-                    if (id == node.tabs[0]) {
-                        self.compact = false;
-                        if (node.tab_count > 1) for (node.tabs[0..node.tab_count]) |p| {
-                            const size = ui.measureText(ctx, self.ws.tree.title(p), .{ .size = 13, .weight = .semibold }, null);
-                            if (@max(52, size.w + 6) > budget) {
-                                self.compact = true;
-                                break;
-                            }
-                        };
+                    const tabs = node.tabs[0..node.tab_count];
+                    const index = std.mem.indexOfScalar(Id, tabs, id).?;
+                    if (index == 0) {
+                        var total: f32 = 0;
+                        for (tabs, 0..) |p, i| {
+                            self.widths[i] = ui.measureText(ctx, self.ws.tree.title(p), style, null).w;
+                            total += @max(52, self.widths[i] + 6);
+                        }
+                        self.extra = @min(18, (space - total) / kit.chart.f(tabs.len));
+                        self.compact = tabs.len > 1 and total > space;
                     }
                     if (self.compact and !state.active) return;
-                    w = @min(w, if (self.compact) @max(0, strip.w - 64) else budget);
+                    text_width = self.widths[index];
+                    const limit = if (self.compact) @max(0, space - 32) else @max(52, text_width + 6) + self.extra;
+                    w = @min(text_width + 24, limit);
                 }
                 const item = ui.div(ctx).h(34).w(w).clip();
                 defer item.end();
@@ -258,4 +266,14 @@ test "split resize, tab reorder and dock, maximize and restore" {
     t.drag(prices.x + 3, prices.y + 5, orders.x + orders.w - 2, orders.y + 5);
     try std.testing.expectEqualSlices(Id, &.{ 1, 0, 2 }, group.tabs[0..3]);
     try std.testing.expect(ws.tree.validate());
+
+    const uneven = [_]dock.PanelInfo{ .{ .title = "Transaction history" }, .{ .title = "A" }, .{ .title = "B" } };
+    var mixed = dock.Tree.init(&uneven);
+    try std.testing.expect(mixed.insert(0, null) and mixed.tabBehind(1, 0) and mixed.tabBehind(2, 0));
+    scene.ws = Workspace.init(mixed);
+    t.resize(302, 270);
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("Transaction history") and t.hasText("B") and !t.hasText("▾"));
+    try t.clickText("B");
+    try std.testing.expect(t.hasText("body 2"));
 }
